@@ -1,1 +1,1099 @@
+name: Build Ultron Android APK
 
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ultron-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: "Ultron"
+  APPLICATION_ID: "com.shahbazglitch.ultron"
+
+  # Set to "latest" to auto-track latest stable Filament release, or pin e.g. "v1.81.1"
+  FILAMENT_VERSION: "latest"
+  RMLUI_VERSION: "6.3"
+  SDL_VERSION: "3.4.22"
+  FREETYPE_VERSION: "VER-2-14-3"
+  LUNASVG_VERSION: "3.5.0"
+
+  ANDROID_API: "36"
+  ANDROID_MIN_SDK: "26"
+  ANDROID_NDK_VERSION: "30.0.16248370"
+  ANDROID_ABI: "arm64-v8a"
+
+  CMAKE_VERSION: "3.31.6"
+  BUILD_TOOLS_VERSION: "36.1.0"
+  AGP_VERSION: "9.5.0"
+  GRADLE_VERSION: "9.9.3"
+
+  APP_VERSION_NAME: "0.1.0"
+  APP_VERSION_CODE: "1"
+
+jobs:
+  build-android:
+    name: Build Ultron
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      # ============================================================
+      # 1. CHECKOUT & TOOLCHAIN
+      # ============================================================
+
+      - name: Checkout Ultron
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21 LTS
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages & Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          fi
+
+          CMAKE_BIN="${ANDROID_HOME}/cmake/${CMAKE_VERSION}/bin"
+          echo "${CMAKE_BIN}" >> "${GITHUB_PATH}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+          echo "FILAMENT_CACHE=${RUNNER_TEMP}/cache/filament" >> "${GITHUB_ENV}"
+          echo "UI_PREBUILT=${RUNNER_TEMP}/cache/ui-prebuilt" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 2. RESOLVE LATEST FILAMENT RELEASE TAG
+      # ============================================================
+
+      - name: Resolve Filament release tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${FILAMENT_VERSION}" == "latest" ]]; then
+            RESOLVED_TAG="$(
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/google/filament/releases/latest" \
+              | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])"
+            )"
+          else
+            RESOLVED_TAG="${FILAMENT_VERSION}"
+          fi
+
+          test -n "${RESOLVED_TAG}"
+          echo "Resolved Filament tag: ${RESOLVED_TAG}"
+          echo "FILAMENT_TAG=${RESOLVED_TAG}" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 3. FILAMENT CACHE (ANDROID ARM64-V8A GLES + LINUX MATC)
+      # ============================================================
+
+      - name: Cache Filament (${{ env.FILAMENT_TAG }})
+        id: cache-filament
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FILAMENT_CACHE }}
+          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v1
+
+      - name: Prepare Filament (Android GLES + matc)
+        if: steps.cache-filament.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y clang lld libc++-dev libc++abi-dev ninja-build
+
+          FILAMENT_SRC="${RUNNER_TEMP}/filament-src"
+          FILAMENT_HOST_BUILD="${RUNNER_TEMP}/filament-host-build"
+          FILAMENT_ANDROID_BUILD="${RUNNER_TEMP}/filament-android-build"
+          NDK_TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+
+          rm -rf "${FILAMENT_SRC}" "${FILAMENT_HOST_BUILD}" "${FILAMENT_ANDROID_BUILD}" "${FILAMENT_CACHE}"
+          mkdir -p "${FILAMENT_CACHE}/bin"
+
+          git clone \
+            --depth 1 \
+            --branch "${FILAMENT_TAG}" \
+            "https://github.com/google/filament.git" \
+            "${FILAMENT_SRC}"
+
+          cmake -G Ninja \
+            -S "${FILAMENT_SRC}" \
+            -B "${FILAMENT_HOST_BUILD}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DFILAMENT_SKIP_SAMPLES=ON \
+            -DFILAMENT_SKIP_SDL2=ON \
+            -DFILAMENT_SUPPORTS_VULKAN=OFF \
+            -DFILAMENT_SUPPORTS_OPENGL=ON
+
+          cmake --build "${FILAMENT_HOST_BUILD}" \
+            --target matc resgen cmgen uberz \
+            --parallel "$(nproc)"
+
+          cmake -G Ninja \
+            -S "${FILAMENT_SRC}" \
+            -B "${FILAMENT_ANDROID_BUILD}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DIMPORT_EXECUTABLES_DIR="${FILAMENT_HOST_BUILD}" \
+            -DFILAMENT_SKIP_SAMPLES=ON \
+            -DFILAMENT_SKIP_SDL2=ON \
+            -DFILAMENT_SUPPORTS_VULKAN=OFF \
+            -DFILAMENT_SUPPORTS_OPENGL=ON \
+            -DFILAMENT_ENABLE_JAVA=OFF \
+            -DCMAKE_INSTALL_PREFIX="${FILAMENT_CACHE}"
+
+          cmake --build "${FILAMENT_ANDROID_BUILD}" \
+            --target install \
+            --parallel "$(nproc)"
+
+          MATC_BIN="$(find "${FILAMENT_HOST_BUILD}" -type f -name 'matc' -executable -print -quit)"
+          test -n "${MATC_BIN}"
+          cp "${MATC_BIN}" "${FILAMENT_CACHE}/bin/matc"
+          chmod +x "${FILAMENT_CACHE}/bin/matc"
+
+          if [[ ! -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a" && -f "${FILAMENT_CACHE}/lib/libfilament.a" ]]; then
+            mkdir -p "${FILAMENT_CACHE}/lib/${ANDROID_ABI}"
+            mv "${FILAMENT_CACHE}/lib/"*.a "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/"
+          fi
+
+          test -f "${FILAMENT_CACHE}/include/filament/Engine.h"
+          test -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a"
+          test -x "${FILAMENT_CACHE}/bin/matc"
+
+          rm -rf "${FILAMENT_SRC}" "${FILAMENT_HOST_BUILD}" "${FILAMENT_ANDROID_BUILD}"
+          echo "Filament ${FILAMENT_TAG} (${ANDROID_ABI}, c++_shared) ready."
+
+      # ============================================================
+      # 4. PREBUILT UI STACK CACHE (FREETYPE + LUNASVG + RMLUI 6.3)
+      # ============================================================
+
+      - name: Cache Prebuilt UI Stack (FreeType + LunaSVG + RmlUi)
+        id: cache-ui
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.UI_PREBUILT }}
+          key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v1
+
+      - name: Build Prebuilt UI Stack (c++_shared)
+        if: steps.cache-ui.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          UI_WORK="${RUNNER_TEMP}/ui-build-work"
+          NDK_TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+
+          rm -rf "${UI_WORK}" "${UI_PREBUILT}"
+          mkdir -p "${UI_WORK}" "${UI_PREBUILT}/Backends"
+
+          git clone --depth 1 --branch "${FREETYPE_VERSION}" \
+            "https://github.com/freetype/freetype.git" \
+            "${UI_WORK}/freetype"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/freetype" \
+            -B "${UI_WORK}/freetype-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DFT_DISABLE_ZLIB=ON \
+            -DFT_DISABLE_BZIP2=ON \
+            -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/freetype-build" --target install --parallel "$(nproc)"
+
+          git clone --depth 1 --recurse-submodules --branch "v${LUNASVG_VERSION}" \
+            "https://github.com/sammycage/lunasvg.git" \
+            "${UI_WORK}/lunasvg"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/lunasvg" \
+            -B "${UI_WORK}/lunasvg-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DLUNASVG_BUILD_EXAMPLES=OFF \
+            -DPLUTOVG_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/lunasvg-build" --target install --parallel "$(nproc)"
+
+          git clone --depth 1 --branch "${RMLUI_VERSION}" \
+            "https://github.com/mikke89/RmlUi.git" \
+            "${UI_WORK}/RmlUi"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/RmlUi" \
+            -B "${UI_WORK}/RmlUi-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_ROOT_PATH="${UI_PREBUILT}" \
+            -DCMAKE_PREFIX_PATH="${UI_PREBUILT}" \
+            -Dplutovg_DIR="${UI_PREBUILT}/lib/cmake/plutovg" \
+            -Dlunasvg_DIR="${UI_PREBUILT}/lib/cmake/lunasvg" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DRMLUI_SAMPLES=OFF \
+            -DRMLUI_FONT_ENGINE=freetype \
+            -DRMLUI_PRECOMPILED_HEADERS=OFF \
+            -DRMLUI_LUA_BINDINGS=OFF \
+            -DRMLUI_LOTTIE_PLUGIN=OFF \
+            -DRMLUI_TRACY_PROFILING=OFF \
+            -DRMLUI_COMPILER_OPTIONS=OFF \
+            -DRMLUI_SVG_PLUGIN=ON \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/RmlUi-build" --target install --parallel "$(nproc)"
+
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Platform_SDL.h" "${UI_PREBUILT}/Backends/"
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Platform_SDL.cpp" "${UI_PREBUILT}/Backends/"
+
+          test -f "${UI_PREBUILT}/lib/cmake/plutovg/plutovgConfig.cmake"
+          test -f "${UI_PREBUILT}/lib/cmake/lunasvg/lunasvgConfig.cmake"
+          test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Platform_SDL.cpp"
+
+          rm -rf "${UI_WORK}"
+          echo "Prebuilt UI stack (c++_shared) ready."
+
+      # ============================================================
+      # 5. GRADLE CACHE
+      # ============================================================
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ env.GRADLE_VERSION }}-agp-${{ env.AGP_VERSION }}-${{ runner.os }}
+          restore-keys: |
+            gradle-${{ env.GRADLE_VERSION }}-
+
+      # ============================================================
+      # 6. PREPARE ANDROID PROJECT & SDL3
+      # ============================================================
+
+      - name: Prepare Android project and SDL3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export ANDROID_PROJECT="${RUNNER_TEMP}/android-project"
+          export SDL_SOURCE="${RUNNER_TEMP}/SDL"
+
+          rm -rf "${ANDROID_PROJECT}" "${SDL_SOURCE}"
+
+          git clone \
+            --depth 1 \
+            --branch "release-${SDL_VERSION}" \
+            "https://github.com/libsdl-org/SDL.git" \
+            "${SDL_SOURCE}"
+
+          cp -a "${SDL_SOURCE}/android-project" "${ANDROID_PROJECT}"
+          cp -a "${SDL_SOURCE}" "${ANDROID_PROJECT}/app/jni/SDL"
+          rm -rf "${ANDROID_PROJECT}/app/jni/SDL/.git"
+
+          echo "ANDROID_PROJECT=${ANDROID_PROJECT}" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 7. PATCH SDL3 ANDROID IME (FIX GHOST TEXT & ENTER DUPLICATION)
+      # ============================================================
+
+      - name: Patch SDL3 Android IME (SDLInputConnection)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGET="${ANDROID_PROJECT}/app/src/main/java/org/libsdl/app/SDLInputConnection.java"
+          test -f "${TARGET}"
+
+          python3 - "${TARGET}" <<'PYEOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          target = Path(sys.argv[1])
+          original = target.read_text(encoding="utf-8")
+
+          native_decls = re.findall(
+              r'^[ \t]*(?:(?:public|protected|private|static|final)\s+)*native\s+[^;]+;',
+              original,
+              flags=re.MULTILINE,
+          )
+
+          if not native_decls or not any("nativeCommitText" in d for d in native_decls):
+              raise RuntimeError(
+                  "Expected nativeCommitText declaration not found in SDLInputConnection.java"
+              )
+
+          native_block = "\n".join("    " + d.strip() for d in native_decls)
+
+          patched = f"""package org.libsdl.app;
+
+          import android.content.Context;
+          import android.text.Editable;
+          import android.view.KeyCharacterMap;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.inputmethod.BaseInputConnection;
+          import android.view.inputmethod.ExtractedText;
+          import android.view.inputmethod.ExtractedTextRequest;
+          import android.view.inputmethod.InputMethodManager;
+
+          class SDLInputConnection extends BaseInputConnection {{
+
+              protected String mCommittedText = "";
+              private String mComposingText = "";
+              private final View mTargetView;
+              private boolean mResetScheduled = false;
+
+          {native_block}
+
+              public SDLInputConnection(View targetView, boolean fullEditor) {{
+                  super(targetView, false);
+                  mTargetView = targetView;
+              }}
+
+              public void reset() {{
+                  mComposingText = "";
+                  mCommittedText = "";
+              }}
+
+              private void scheduleImeReset() {{
+                  if (mResetScheduled || mTargetView == null) {{
+                      return;
+                  }}
+                  mResetScheduled = true;
+                  mTargetView.post(new Runnable() {{
+                      @Override
+                      public void run() {{
+                          mResetScheduled = false;
+                          mComposingText = "";
+                          mCommittedText = "";
+                          final Context ctx = mTargetView.getContext();
+                          if (ctx == null) {{
+                              return;
+                          }}
+                          final InputMethodManager imm =
+                              (InputMethodManager) ctx.getSystemService(
+                                  Context.INPUT_METHOD_SERVICE);
+                          if (imm != null && imm.isActive(mTargetView)) {{
+                              imm.restartInput(mTargetView);
+                          }}
+                      }}
+                  }});
+              }}
+
+              @Override
+              public Editable getEditable() {{ return null; }}
+
+              @Override
+              public CharSequence getTextBeforeCursor(int n, int flags) {{ return ""; }}
+
+              @Override
+              public CharSequence getTextAfterCursor(int n, int flags) {{ return ""; }}
+
+              @Override
+              public CharSequence getSelectedText(int flags) {{ return null; }}
+
+              @Override
+              public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {{ return null; }}
+
+              @Override
+              public boolean setComposingRegion(int start, int end) {{ return true; }}
+
+              private void sendKeyPress(int keyCode) {{
+                  SDLActivity.onNativeKeyDown(keyCode);
+                  SDLActivity.onNativeKeyUp(keyCode);
+              }}
+
+              private void commitUtf8Text(String text) {{
+                  if (text == null || text.isEmpty()) {{
+                      return;
+                  }}
+
+                  boolean hadNewline = false;
+                  int start = 0;
+                  final int len = text.length();
+                  for (int i = 0; i < len; ++i) {{
+                      final char ch = text.charAt(i);
+                      if (ch == '\\n' || ch == '\\r') {{
+                          if (i > start) {{
+                              nativeCommitText(text.substring(start, i), 1);
+                          }}
+                          if (ch == '\\n') {{
+                              hadNewline = true;
+                              sendKeyPress(KeyEvent.KEYCODE_ENTER);
+                          }}
+                          start = i + 1;
+                      }}
+                  }}
+
+                  if (start < len) {{
+                      nativeCommitText(text.substring(start), 1);
+                  }}
+
+                  if (hadNewline) {{
+                      scheduleImeReset();
+                  }}
+              }}
+
+              private static int commonCodePointPrefixLength(String a, String b) {{
+                  final int maxLen = Math.min(a.length(), b.length());
+                  int i = 0;
+                  while (i < maxLen) {{
+                      final int cpA = a.codePointAt(i);
+                      final int cpB = b.codePointAt(i);
+                      if (cpA != cpB) {{
+                          break;
+                      }}
+                      i += Character.charCount(cpA);
+                  }}
+                  return i;
+              }}
+
+              private void replaceComposing(String nextText, boolean finish) {{
+                  final String safeNext = (nextText != null) ? nextText : "";
+                  final int prefixLen = commonCodePointPrefixLength(mComposingText, safeNext);
+                  final int deleteCodePoints =
+                      mComposingText.codePointCount(prefixLen, mComposingText.length());
+
+                  for (int i = 0; i < deleteCodePoints; ++i) {{
+                      sendKeyPress(KeyEvent.KEYCODE_DEL);
+                  }}
+
+                  if (prefixLen < safeNext.length()) {{
+                      commitUtf8Text(safeNext.substring(prefixLen));
+                  }}
+
+                  mComposingText = finish ? "" : safeNext;
+                  mCommittedText = "";
+              }}
+
+              @Override
+              public boolean setComposingText(CharSequence text, int newCursorPosition) {{
+                  replaceComposing(text != null ? text.toString() : "", false);
+                  return true;
+              }}
+
+              @Override
+              public boolean commitText(CharSequence text, int newCursorPosition) {{
+                  replaceComposing(text != null ? text.toString() : "", true);
+                  return true;
+              }}
+
+              @Override
+              public boolean finishComposingText() {{
+                  mComposingText = "";
+                  mCommittedText = "";
+                  return true;
+              }}
+
+              @Override
+              public boolean deleteSurroundingText(int beforeLength, int afterLength) {{
+                  int deleteCodePoints = 0;
+                  int remaining = Math.max(beforeLength, 0);
+
+                  while (remaining > 0 && !mComposingText.isEmpty()) {{
+                      final int cp = mComposingText.codePointBefore(mComposingText.length());
+                      final int charCount = Character.charCount(cp);
+                      mComposingText = mComposingText.substring(
+                          0, mComposingText.length() - charCount);
+                      remaining = Math.max(0, remaining - charCount);
+                      ++deleteCodePoints;
+                  }}
+
+                  deleteCodePoints += remaining;
+
+                  for (int i = 0; i < deleteCodePoints; ++i) {{
+                      sendKeyPress(KeyEvent.KEYCODE_DEL);
+                  }}
+                  for (int i = 0; i < Math.max(afterLength, 0); ++i) {{
+                      sendKeyPress(KeyEvent.KEYCODE_FORWARD_DEL);
+                  }}
+                  return true;
+              }}
+
+              @Override
+              public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {{
+                  int deleteCodePoints = 0;
+                  int remaining = Math.max(beforeLength, 0);
+
+                  while (remaining > 0 && !mComposingText.isEmpty()) {{
+                      final int cp = mComposingText.codePointBefore(mComposingText.length());
+                      final int charCount = Character.charCount(cp);
+                      mComposingText = mComposingText.substring(
+                          0, mComposingText.length() - charCount);
+                      --remaining;
+                      ++deleteCodePoints;
+                  }}
+
+                  deleteCodePoints += remaining;
+
+                  for (int i = 0; i < deleteCodePoints; ++i) {{
+                      sendKeyPress(KeyEvent.KEYCODE_DEL);
+                  }}
+                  for (int i = 0; i < Math.max(afterLength, 0); ++i) {{
+                      sendKeyPress(KeyEvent.KEYCODE_FORWARD_DEL);
+                  }}
+                  return true;
+              }}
+
+              @Override
+              public boolean sendKeyEvent(KeyEvent event) {{
+                  if (event == null) {{
+                      return false;
+                  }}
+
+                  final int action = event.getAction();
+                  final int keyCode = event.getKeyCode();
+
+                  if (keyCode == KeyEvent.KEYCODE_BACK) {{
+                      return super.sendKeyEvent(event);
+                  }}
+
+                  if (action == KeyEvent.ACTION_MULTIPLE) {{
+                      final String chars = event.getCharacters();
+                      if (chars != null && !chars.isEmpty()) {{
+                          commitText(chars, 1);
+                      }}
+                      return true;
+                  }}
+
+                  if (keyCode == KeyEvent.KEYCODE_DEL) {{
+                      if (action == KeyEvent.ACTION_DOWN) {{
+                          if (!mComposingText.isEmpty()) {{
+                              final int cp = mComposingText.codePointBefore(mComposingText.length());
+                              mComposingText = mComposingText.substring(
+                                  0, mComposingText.length() - Character.charCount(cp));
+                          }}
+                          SDLActivity.onNativeKeyDown(keyCode);
+                      }} else if (action == KeyEvent.ACTION_UP) {{
+                          SDLActivity.onNativeKeyUp(keyCode);
+                      }}
+                      return true;
+                  }}
+
+                  if (keyCode == KeyEvent.KEYCODE_ENTER) {{
+                      if (action == KeyEvent.ACTION_DOWN) {{
+                          mComposingText = "";
+                          SDLActivity.onNativeKeyDown(keyCode);
+                          scheduleImeReset();
+                      }} else if (action == KeyEvent.ACTION_UP) {{
+                          SDLActivity.onNativeKeyUp(keyCode);
+                          scheduleImeReset();
+                      }}
+                      return true;
+                  }}
+
+                  if (action == KeyEvent.ACTION_DOWN) {{
+                      final int unicode = event.getUnicodeChar();
+                      if (unicode != 0 &&
+                          (unicode & KeyCharacterMap.COMBINING_ACCENT) == 0 &&
+                          (event.isPrintingKey() || keyCode == KeyEvent.KEYCODE_SPACE)) {{
+                          mComposingText = "";
+                          commitUtf8Text(new String(Character.toChars(unicode)));
+                          return true;
+                      }}
+                      SDLActivity.onNativeKeyDown(keyCode);
+                      return true;
+                  }}
+
+                  if (action == KeyEvent.ACTION_UP) {{
+                      SDLActivity.onNativeKeyUp(keyCode);
+                      return true;
+                  }}
+
+                  return super.sendKeyEvent(event);
+              }}
+
+              @Override
+              public void closeConnection() {{
+                  mResetScheduled = false;
+                  mComposingText = "";
+                  mCommittedText = "";
+                  super.closeConnection();
+              }}
+          }}
+          """
+
+          target.write_text(patched, encoding="utf-8")
+          print("SDLInputConnection IME patch: PASSED")
+          PYEOF
+
+      # ============================================================
+      # 8. CONFIGURE GRADLE PROJECT (c++_shared + FILAMENT + UI CACHE)
+      # ============================================================
+
+      - name: Configure Gradle project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "${ANDROID_PROJECT}/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application' version '${AGP_VERSION}' apply false
+          }
+          EOF
+
+          cat > "${ANDROID_PROJECT}/settings.gradle" <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "Ultron"
+          include(":app")
+          EOF
+
+          cat > "${ANDROID_PROJECT}/gradle/wrapper/gradle-wrapper.properties" <<EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
+          cat > "${ANDROID_PROJECT}/app/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace = "${APPLICATION_ID}"
+              compileSdk = ${ANDROID_API}
+              buildToolsVersion = "${BUILD_TOOLS_VERSION}"
+              ndkVersion = "${ANDROID_NDK_VERSION}"
+
+              defaultConfig {
+                  applicationId = "${APPLICATION_ID}"
+                  minSdk = ${ANDROID_MIN_SDK}
+                  targetSdk = ${ANDROID_API}
+                  versionCode = ${APP_VERSION_CODE}
+                  versionName = "${APP_VERSION_NAME}"
+
+                  externalNativeBuild {
+                      cmake {
+                          arguments "-DANDROID_PLATFORM=android-${ANDROID_MIN_SDK}",
+                                    "-DANDROID_STL=c++_shared",
+                                    "-DFILAMENT_DIR=${FILAMENT_CACHE}",
+                                    "-DUI_PREBUILT_DIR=${UI_PREBUILT}"
+                          abiFilters "${ANDROID_ABI}"
+                      }
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      debuggable true
+                  }
+                  release {
+                      minifyEnabled false
+                      proguardFiles(
+                          getDefaultProguardFile('proguard-android-optimize.txt'),
+                          'proguard-rules.pro'
+                      )
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path 'jni/CMakeLists.txt'
+                      version '${CMAKE_VERSION}'
+                  }
+              }
+
+              lint {
+                  abortOnError false
+              }
+          }
+          EOF
+
+          cat > "${ANDROID_PROJECT}/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx4096m
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          EOF
+
+          mkdir -p "${ANDROID_PROJECT}/app/src/main/res/values"
+          cat > "${ANDROID_PROJECT}/app/src/main/res/values/strings.xml" <<EOF
+          <resources>
+              <string name="app_name">${APP_NAME}</string>
+          </resources>
+          EOF
+
+      # ============================================================
+      # 9. ADAPTIVE ICON FROM ultron.png (IF PRESENT)
+      # ============================================================
+
+      - name: Generate adaptive icon (if ultron.png exists)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ICON_SOURCE=""
+          for candidate in \
+            "${GITHUB_WORKSPACE}/assets/ultron.png" \
+            "${GITHUB_WORKSPACE}/.github/assets/ultron.png" \
+            "${GITHUB_WORKSPACE}/ultron.png"; do
+            if [[ -f "${candidate}" ]]; then
+              ICON_SOURCE="${candidate}"
+              break
+            fi
+          done
+
+          if [[ -z "${ICON_SOURCE}" ]]; then
+            echo "No ultron.png supplied; keeping default SDL launcher icon."
+            exit 0
+          fi
+
+          if command -v magick >/dev/null 2>&1; then
+            MAGICK="magick"
+          elif command -v convert >/dev/null 2>&1; then
+            MAGICK="convert"
+          else
+            sudo apt-get update
+            sudo apt-get install -y imagemagick
+            MAGICK="$(command -v magick || command -v convert)"
+          fi
+
+          ICON_WORK="${RUNNER_TEMP}/ultron-icon"
+          rm -rf "${ICON_WORK}"
+          mkdir -p \
+            "${ICON_WORK}" \
+            "${ANDROID_PROJECT}/app/src/main/res/drawable-nodpi" \
+            "${ANDROID_PROJECT}/app/src/main/res/mipmap-anydpi-v26"
+
+          "${MAGICK}" "${ICON_SOURCE}" -resize 720x720 "${ICON_WORK}/fg.png"
+          "${MAGICK}" -size 1080x1080 xc:none "${ICON_WORK}/canvas.png"
+          "${MAGICK}" "${ICON_WORK}/canvas.png" "${ICON_WORK}/fg.png" \
+            -gravity center -composite \
+            "${ANDROID_PROJECT}/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png"
+
+          cat > "${ANDROID_PROJECT}/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/transparent" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+          echo "Adaptive icon generated from ${ICON_SOURCE}."
+
+      # ============================================================
+      # 10. ANDROID MANIFEST
+      # ============================================================
+
+      - name: Generate Android manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "${ANDROID_PROJECT}/app/src/main/AndroidManifest.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              android:versionCode="${APP_VERSION_CODE}"
+              android:versionName="${APP_VERSION_NAME}"
+              android:installLocation="auto">
+
+              <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+              <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+              <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+              <uses-feature android:name="android.hardware.type.pc" android:required="false" />
+
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="true"
+                  android:theme="@style/AppTheme"
+                  android:hardwareAccelerated="true"
+                  android:enableOnBackInvokedCallback="false">
+
+                  <activity
+                      android:name="org.libsdl.app.SDLActivity"
+                      android:label="@string/app_name"
+                      android:alwaysRetainTaskState="true"
+                      android:launchMode="singleInstance"
+                      android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                      android:preferMinimalPostProcessing="true"
+                      android:windowSoftInputMode="adjustNothing"
+                      android:exported="true">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                  </activity>
+
+              </application>
+
+          </manifest>
+          EOF
+
+      # ============================================================
+      # 11. STAGE SOURCES, ASSETS & AUTO-COMPILE MATERIALS (.mat -> .filamat)
+      # ============================================================
+
+      - name: Stage native sources, assets & compile Filament materials
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find_file() {
+            for p in "$@"; do
+              if [[ -f "${p}" ]]; then echo "${p}"; return 0; fi
+            done
+            return 1
+          }
+
+          find_dir() {
+            for p in "$@"; do
+              if [[ -d "${p}" ]]; then echo "${p}"; return 0; fi
+            done
+            return 1
+          }
+
+          SOURCE_CMAKE="$(find_file "${GITHUB_WORKSPACE}/CMakeLists.txt" "${GITHUB_WORKSPACE}/.github/CMakeLists.txt")"
+          SOURCE_MAIN="$(find_file "${GITHUB_WORKSPACE}/main.cpp" "${GITHUB_WORKSPACE}/.github/main.cpp")"
+          SOURCE_API="$(find_file "${GITHUB_WORKSPACE}/api.h" "${GITHUB_WORKSPACE}/.github/api.h")"
+
+          NATIVE_DIR="${ANDROID_PROJECT}/app/jni"
+          ASSETS_UI="${ANDROID_PROJECT}/app/src/main/assets/ui"
+          ASSETS_FONTS="${ANDROID_PROJECT}/app/src/main/assets/fonts"
+          ASSETS_MATS="${ANDROID_PROJECT}/app/src/main/assets/materials"
+
+          mkdir -p \
+            "${NATIVE_DIR}/core" \
+            "${NATIVE_DIR}/action" \
+            "${NATIVE_DIR}/third_party" \
+            "${ASSETS_UI}" \
+            "${ASSETS_FONTS}" \
+            "${ASSETS_MATS}"
+
+          cp "${SOURCE_CMAKE}" "${NATIVE_DIR}/CMakeLists.txt"
+          cp "${SOURCE_MAIN}" "${NATIVE_DIR}/main.cpp"
+          cp "${SOURCE_API}" "${NATIVE_DIR}/api.h"
+
+          if SOURCE_CORE="$(find_dir "${GITHUB_WORKSPACE}/core" "${GITHUB_WORKSPACE}/.github/core")"; then
+            cp -a "${SOURCE_CORE}/." "${NATIVE_DIR}/core/"
+          fi
+
+          if SOURCE_TP="$(find_dir "${GITHUB_WORKSPACE}/third_party")"; then
+            cp -a "${SOURCE_TP}/." "${NATIVE_DIR}/third_party/"
+          fi
+          if [[ ! -f "${NATIVE_DIR}/third_party/stb_image.h" ]]; then
+            curl -fsSL "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h" \
+              -o "${NATIVE_DIR}/third_party/stb_image.h"
+          fi
+
+          if SOURCE_ACTION="$(find_dir "${GITHUB_WORKSPACE}/action" "${GITHUB_WORKSPACE}/.github/action")"; then
+            cp -a "${SOURCE_ACTION}/." "${NATIVE_DIR}/action/"
+          fi
+
+          if SOURCE_UI="$(find_dir "${GITHUB_WORKSPACE}/ui" "${GITHUB_WORKSPACE}/.github/ui")"; then
+            cp -a "${SOURCE_UI}/." "${ASSETS_UI}/"
+          fi
+
+          if SOURCE_FONTS="$(find_dir "${GITHUB_WORKSPACE}/fonts" "${GITHUB_WORKSPACE}/.github/fonts")"; then
+            cp -a "${SOURCE_FONTS}/." "${ASSETS_FONTS}/"
+          fi
+
+          MATC="${FILAMENT_CACHE}/bin/matc"
+          test -x "${MATC}"
+
+          if SOURCE_MATS="$(find_dir "${GITHUB_WORKSPACE}/materials" "${GITHUB_WORKSPACE}/.github/materials")"; then
+            while IFS= read -r -d '' MAT_FILE; do
+              BASE="$(basename "${MAT_FILE}" .mat)"
+              echo "Compiling material: ${BASE}.mat -> ${BASE}.filamat"
+              "${MATC}" \
+                --platform=mobile \
+                --api=opengl \
+                --optimize \
+                -o "${ASSETS_MATS}/${BASE}.filamat" \
+                "${MAT_FILE}"
+            done < <(find "${SOURCE_MATS}" -maxdepth 2 -type f -name '*.mat' -print0)
+          fi
+
+          echo "Staging & material compilation: PASSED"
+
+      # ============================================================
+      # 12. VERIFY PROJECT & BUILD APK
+      # ============================================================
+
+      - name: Verify staged project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NATIVE_DIR="${ANDROID_PROJECT}/app/jni"
+          test -f "${NATIVE_DIR}/CMakeLists.txt"
+          test -f "${NATIVE_DIR}/main.cpp"
+          test -f "${NATIVE_DIR}/api.h"
+          test -f "${NATIVE_DIR}/third_party/stb_image.h"
+          test -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a"
+          test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
+
+          grep -q 'Filament::Core' "${NATIVE_DIR}/CMakeLists.txt"
+          grep -q 'RMLUI_SDL_VERSION_MAJOR=3' "${NATIVE_DIR}/CMakeLists.txt"
+          grep -q 'c++_shared' "${ANDROID_PROJECT}/app/build.gradle"
+
+          echo "Staged project verification: PASSED"
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "${ANDROID_PROJECT}"
+          chmod +x ./gradlew
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --info \
+            --console=plain \
+            assembleDebug \
+            2>&1 | tee "${RUNNER_TEMP}/gradle-build.log"
+
+      # ============================================================
+      # 13. VALIDATE & UPLOAD APK
+      # ============================================================
+
+      - name: Validate and prepare APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="${ANDROID_PROJECT}/app/build/outputs/apk/debug/app-debug.apk"
+          BADGING="${RUNNER_TEMP}/apk-badging.txt"
+          APK_CONTENTS="${RUNNER_TEMP}/apk-contents.txt"
+
+          test -f "${APK}"
+          mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+          cp "${APK}" "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
+
+          "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt2" \
+            dump badging "${APK}" | tee "${BADGING}"
+
+          grep -q "package: name='${APPLICATION_ID}'" "${BADGING}"
+          grep -q "application-label:'${APP_NAME}'" "${BADGING}"
+          grep -q "native-code: '${ANDROID_ABI}'" "${BADGING}"
+          grep -q "uses-gl-es: '0x30002'" "${BADGING}"
+          grep -q "sdkVersion:'${ANDROID_MIN_SDK}'" "${BADGING}"
+          grep -q "targetSdkVersion:'${ANDROID_API}'" "${BADGING}"
+
+          unzip -Z1 "${APK}" > "${APK_CONTENTS}"
+
+          grep -Fqx "lib/${ANDROID_ABI}/libmain.so" "${APK_CONTENTS}"
+          grep -Fqx "lib/${ANDROID_ABI}/libSDL3.so" "${APK_CONTENTS}"
+          grep -Fqx "lib/${ANDROID_ABI}/libc++_shared.so" "${APK_CONTENTS}"
+
+          echo "APK validation: PASSED"
+          ls -lh "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
+
+      - name: Upload Ultron APK
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ultron-android-debug
+          path: artifacts/ultron-debug.apk
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Generate build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "# Ultron Android Build"
+            echo
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| App | ${APP_NAME} |"
+            echo "| Package | ${APPLICATION_ID} |"
+            echo "| Filament | ${FILAMENT_TAG:-unknown} (OpenGL ES 3.2, cached) |"
+            echo "| RmlUi | ${RMLUI_VERSION} + FreeType ${FREETYPE_VERSION} + LunaSVG ${LUNASVG_VERSION} (cached) |"
+            echo "| SDL3 | ${SDL_VERSION} (IME patched) |"
+            echo "| Android SDK / Min | API ${ANDROID_API} / Min ${ANDROID_MIN_SDK} |"
+            echo "| AGP / Gradle | ${AGP_VERSION} / ${GRADLE_VERSION} |"
+            echo "| NDK / CMake / STL | ${ANDROID_NDK_VERSION} / ${CMAKE_VERSION} / c++_shared |"
+            echo "| ABI | ${ANDROID_ABI} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ultron-build-diagnostics
+          path: |
+            ${{ runner.temp }}/gradle-build.log
+            ${{ runner.temp }}/apk-badging.txt
+            ${{ runner.temp }}/apk-contents.txt
+          if-no-files-found: warn
+          compression-level: 6
