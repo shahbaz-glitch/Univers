@@ -1,0 +1,55 @@
+Material {
+    name : rml_ui,
+    vertexDomain : device,
+    parameters : [
+        {
+            type : sampler2d,
+            name : albedo
+        },
+        {
+            type : mat4,
+            name : transform
+        },
+        {
+            type : vec2,
+            name : translation
+        },
+        {
+            type : vec4,
+            name : clipRect
+        }
+    ],
+    requires : [
+        uv0,
+        color
+    ],
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    depthCulling : false,
+    culling : none,
+    flipUV : false
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec4 pos = vec4(material.worldPosition.xy + materialParams.translation, 0.0, 1.0);
+        material.worldPosition = materialParams.transform * pos;
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+
+        // Scissor clipping in framebuffer pixels: clipRect = (minX, minY, maxX, maxY)
+        vec4 clip = materialParams.clipRect;
+        if (gl_FragCoord.x < clip.x || gl_FragCoord.x > clip.z ||
+            gl_FragCoord.y < clip.y || gl_FragCoord.y > clip.w) {
+            discard;
+        }
+
+        vec4 tex = texture(materialParams_albedo, getUV0());
+        material.baseColor = tex * getColor();
+    }
+}
