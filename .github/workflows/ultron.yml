@@ -112,17 +112,18 @@ jobs:
           echo "FILAMENT_TAG=${RESOLVED_TAG}" >> "${GITHUB_ENV}"
 
       # ============================================================
-      # 3. FILAMENT CACHE (ANDROID ARM64-V8A GLES + LINUX MATC)
+      # 3. FILAMENT CACHE (IMMEDIATE SAVE ON SUCCESS)
       # ============================================================
 
-      - name: Cache Filament (${{ env.FILAMENT_TAG }})
+      - name: Restore Filament cache (${{ env.FILAMENT_TAG }})
         id: cache-filament
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.FILAMENT_CACHE }}
           key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
 
       - name: Prepare Filament (Android GLES + matc)
+        id: build-filament
         if: steps.cache-filament.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -154,7 +155,7 @@ jobs:
             "https://github.com/google/filament.git" \
             "${FILAMENT_SRC}"
 
-          # Build only the host shader/resource tools needed by Android cross-compilation
+          # Build host shader/resource tools needed by Android cross-compilation
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_HOST_BUILD}" \
@@ -171,7 +172,6 @@ jobs:
             --target matc resgen cmgen uberz glslminifier \
             --parallel "$(nproc)"
 
-          # Auto-detect exact relative directory where Filament wrote ImportExecutables-Release.cmake
           IMPORT_FILE="$(find "${FILAMENT_SRC}" -maxdepth 4 -type f -name 'ImportExecutables-Release.cmake' -print -quit)"
           if [[ -z "${IMPORT_FILE}" ]]; then
             echo "ERROR: ImportExecutables-Release.cmake not found under ${FILAMENT_SRC}"
@@ -210,7 +210,6 @@ jobs:
           cp "${MATC_BIN}" "${FILAMENT_CACHE}/bin/matc"
           chmod +x "${FILAMENT_CACHE}/bin/matc"
 
-          # Normalize lib layout to lib/<ANDROID_ABI> (handles lib/ or lib/aarch64/)
           if [[ ! -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a" ]]; then
             FOUND_LIB_FILE="$(find "${FILAMENT_CACHE}/lib" -type f -name 'libfilament.a' -print -quit)"
             test -n "${FOUND_LIB_FILE}"
@@ -228,18 +227,26 @@ jobs:
           rm -rf "${FILAMENT_SRC}"
           echo "Filament ${FILAMENT_TAG} (${ANDROID_ABI}, c++_shared) ready."
 
+      - name: Save Filament cache (${{ env.FILAMENT_TAG }})
+        if: steps.cache-filament.outputs.cache-hit != 'true' && steps.build-filament.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.FILAMENT_CACHE }}
+          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
+
       # ============================================================
       # 4. PREBUILT UI STACK CACHE (FREETYPE + LUNASVG + RMLUI 6.3)
       # ============================================================
 
-      - name: Cache Prebuilt UI Stack (FreeType + LunaSVG + RmlUi)
+      - name: Restore Prebuilt UI Stack cache
         id: cache-ui
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.UI_PREBUILT }}
-          key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v1
+          key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
 
       - name: Build Prebuilt UI Stack (c++_shared)
+        id: build-ui
         if: steps.cache-ui.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -251,6 +258,7 @@ jobs:
           rm -rf "${UI_WORK}" "${UI_PREBUILT}"
           mkdir -p "${UI_WORK}" "${UI_PREBUILT}/Backends"
 
+          # --- 4a. FreeType ---
           git clone --depth 1 --branch "${FREETYPE_VERSION}" \
             "https://github.com/freetype/freetype.git" \
             "${UI_WORK}/freetype"
@@ -274,6 +282,7 @@ jobs:
 
           cmake --build "${UI_WORK}/freetype-build" --target install --parallel "$(nproc)"
 
+          # --- 4b. LunaSVG + PlutoVG ---
           git clone --depth 1 --recurse-submodules --branch "v${LUNASVG_VERSION}" \
             "https://github.com/sammycage/lunasvg.git" \
             "${UI_WORK}/lunasvg"
@@ -294,6 +303,27 @@ jobs:
 
           cmake --build "${UI_WORK}/lunasvg-build" --target install --parallel "$(nproc)"
 
+          # Fix plutovgConfig.cmake missing find_dependency(Threads) required by plutovg::plutovg
+          PLUTOVG_CONFIG="${UI_PREBUILT}/lib/cmake/plutovg/plutovgConfig.cmake"
+          test -f "${PLUTOVG_CONFIG}"
+          python3 - "${PLUTOVG_CONFIG}" <<'PYEOF'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          if "find_dependency(Threads)" not in txt:
+              patch = "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\n"
+              anchor = 'include("${CMAKE_CURRENT_LIST_DIR}/plutovgTargets.cmake")'
+              if anchor in txt:
+                  txt = txt.replace(anchor, patch + anchor, 1)
+              else:
+                  txt = patch + txt
+              p.write_text(txt, encoding="utf-8")
+          PYEOF
+          grep -q "find_dependency(Threads)" "${PLUTOVG_CONFIG}"
+
+          # --- 4c. RmlUi 6.3 ---
           git clone --depth 1 --branch "${RMLUI_VERSION}" \
             "https://github.com/mikke89/RmlUi.git" \
             "${UI_WORK}/RmlUi"
@@ -334,6 +364,13 @@ jobs:
 
           rm -rf "${UI_WORK}"
           echo "Prebuilt UI stack (c++_shared) ready."
+
+      - name: Save Prebuilt UI Stack cache
+        if: steps.cache-ui.outputs.cache-hit != 'true' && steps.build-ui.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.UI_PREBUILT }}
+          key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
 
       # ============================================================
       # 5. GRADLE CACHE
