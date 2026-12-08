@@ -27,6 +27,15 @@ using Handle  = uint64_t;
 
 // -----------------------------------------------------------------------------
 // Plug-in Module Contract (Every Feature / App / 3D World Implements This)
+//
+// Thread Contract:
+// - All lifecycle callbacks (onInit, onEvent, onUpdate, onRender, onResize,
+//   onPause, onLowMemory, onShutdown) execute on the runtime main thread.
+// - Background threads must marshal work to the main thread via api::post().
+//
+// Rendering Contract:
+// - onRender() executes inside the runtime-managed Filament frame.
+// - Modules must NOT call renderer->beginFrame() or renderer->endFrame().
 // -----------------------------------------------------------------------------
 
 struct Module {
@@ -49,6 +58,18 @@ struct ModuleEntry {
     int renderLayer  = 100; // Higher draws on top & receives touch first (e.g. 3D=100, UI=1000)
     bool initialized = false;
 };
+
+// -----------------------------------------------------------------------------
+// Static Startup Module Registry
+//
+// Registration Contract:
+// - Modules must only register during single-threaded static startup (via
+//   REGISTER_MODULE / REGISTER_MODULE_EX) before main() initializes the runtime.
+// - The runtime sets frozen() to true before module execution begins; any
+//   registration attempt while active is rejected.
+// - Note: frozen() prevents post-startup mutation, NOT concurrent vector access.
+//   Do not call Registry::add() or mutate Registry::all() from worker threads.
+// -----------------------------------------------------------------------------
 
 struct Registry {
     static std::vector<ModuleEntry>& all() {
@@ -102,9 +123,14 @@ Handle on(Rml::Element* element, const char* event, EventFn fn);
 void off(Handle handle);
 
 // -----------------------------------------------------------------------------
-// Module-to-Module Service Sharing (Thread-Safe Lookup)
-// Ownership: Provider owns the pointer and must call removeService(name)
-// before destroying the object (typically in onShutdown()).
+// Module-to-Module Service Sharing (Thread-Safe Registry Lookup)
+//
+// Lifetime Contract:
+// - Service pointers are strictly NON-OWNING; the provider owns the object.
+// - Providers MUST call removeService(name) before destroying the object
+//   (typically in onShutdown()).
+// - Callers must NOT dereference a pointer after its provider removes or
+//   destroys the object. Prefer looking up on demand on the main thread.
 // -----------------------------------------------------------------------------
 
 bool provideRaw(const char* name, void* ptr);
@@ -130,7 +156,7 @@ bool post(TaskFn fn);
 } // namespace api
 
 // -----------------------------------------------------------------------------
-// Auto-Registration Macros (Zero Changes Needed in main.cpp)
+// Auto-Registration Macros (Startup-Only, Zero Changes Needed in main.cpp)
 // -----------------------------------------------------------------------------
 
 #define REGISTER_MODULE_EX(ClassName, InitPriority, RenderLayer)                \
