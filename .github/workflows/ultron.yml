@@ -146,23 +146,29 @@ jobs:
             "https://github.com/google/filament.git" \
             "${FILAMENT_SRC}"
 
-          # Build host shader/resource tools inside source tree so relative IMPORT_EXECUTABLES_DIR resolves cleanly
+          # Build host shader/resource tools with IMPORT_EXECUTABLES_DIR set so
+          # ImportExecutables-Release.cmake is exported into out/cmake-release/
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_HOST_BUILD}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
+            -DIMPORT_EXECUTABLES_DIR="${FILAMENT_HOST_REL}" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_SUPPORTS_VULKAN=OFF \
             -DFILAMENT_SUPPORTS_OPENGL=ON
 
           cmake --build "${FILAMENT_HOST_BUILD}" \
-            --target matc resgen cmgen uberz \
+            --target matc resgen cmgen filamesh uberz glslminifier \
             --parallel "$(nproc)"
 
-          test -f "${FILAMENT_HOST_BUILD}/ImportExecutables-Release.cmake"
+          if [[ ! -f "${FILAMENT_HOST_BUILD}/ImportExecutables-Release.cmake" ]]; then
+            echo "ERROR: ImportExecutables-Release.cmake not found in ${FILAMENT_HOST_BUILD}"
+            find "${FILAMENT_SRC}" -maxdepth 3 -name 'ImportExecutables*.cmake' -print || true
+            exit 1
+          fi
 
           # Cross-compile Filament for Android arm64-v8a (OpenGL ES 3.2 only, c++_shared)
           cmake -G Ninja \
