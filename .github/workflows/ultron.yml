@@ -120,7 +120,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.FILAMENT_CACHE }}
-          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
+          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
 
       - name: Prepare Filament (Android GLES + matc)
         if: steps.cache-filament.outputs.cache-hit != 'true'
@@ -182,7 +182,7 @@ jobs:
           IMPORT_DIR_REL="${IMPORT_DIR_ABS#${FILAMENT_SRC}/}"
           echo "Using IMPORT_EXECUTABLES_DIR=${IMPORT_DIR_REL}"
 
-          # Cross-compile Filament for Android arm64-v8a (OpenGL ES 3.2 only, c++_shared)
+          # Cross-compile Filament for Android arm64-v8a (OpenGL ES 3.2 + EGL, c++_shared)
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_ANDROID_BUILD}" \
@@ -191,6 +191,8 @@ jobs:
             -DANDROID_ABI="${ANDROID_ABI}" \
             -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
             -DANDROID_STL=c++_shared \
+            -DEGL=ON \
+            -DDIST_ARCH="${ANDROID_ABI}" \
             -DIMPORT_EXECUTABLES_DIR="${IMPORT_DIR_REL}" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
