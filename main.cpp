@@ -4,6 +4,11 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <SDL3/SDL_system.h>
+
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <jni.h>
 
 #include <filament/Engine.h>
 #include <filament/Renderer.h>
@@ -16,11 +21,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,9 +46,15 @@ std::atomic_bool g_running{true};
 std::atomic_bool g_paused{false};
 std::atomic_bool g_low_memory{false};
 std::atomic_bool g_accept_tasks{false};
+std::atomic_bool g_swapchain_active{false};
+std::atomic_bool g_surface_dirty{true};
+
+std::thread::id g_main_thread_id{};
+std::mutex g_pause_mutex;
+std::condition_variable g_pause_cv;
 
 SDL_Window* g_window = nullptr;
-void* g_last_native_window = nullptr;
+ANativeWindow* g_held_native_window = nullptr;
 
 filament::Engine* g_engine = nullptr;
 filament::SwapChain* g_swap_chain = nullptr;
@@ -140,7 +154,6 @@ struct FnListener final : Rml::EventListener {
         }
         DispatchGuard guard;
         try {
-            // Copy callback so calling api::off() or api::setRml(nullptr) inside fn is safe
             auto cb = fn;
             cb(event);
         } catch (const std::exception& e) {
@@ -193,58 +206,65 @@ void ClearAllListeners() {
             t->RemoveEventListener(l->eventName, l.get());
         }
     }
-    // Defer actual memory destruction if called from inside an active UI callback
     if (g_dispatch_depth == 0) {
         list.clear();
     }
 }
 
 // -----------------------------------------------------------------------------
-// Android UI-Thread Event Watch (Lightweight, Atomics Only, Non-Blocking)
+// Android Live Surface (Refcounted ANativeWindow) & Filament SwapChain
 // -----------------------------------------------------------------------------
 
-bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
-    if (event == nullptr) {
-        return true;
-    }
-    switch (event->type) {
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
-        case SDL_EVENT_DID_ENTER_BACKGROUND:
-        case SDL_EVENT_WILL_ENTER_FOREGROUND:
-            g_paused.store(true, std::memory_order_release);
-            break;
-
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
-            g_paused.store(false, std::memory_order_release);
-            break;
-
-        case SDL_EVENT_LOW_MEMORY:
-            g_low_memory.store(true, std::memory_order_release);
-            break;
-
-        case SDL_EVENT_TERMINATING:
-            g_running.store(false, std::memory_order_release);
-            break;
-
-        default:
-            break;
-    }
-    return true;
-}
-
-// -----------------------------------------------------------------------------
-// Android ANativeWindow, Display Refresh Rate & Filament SwapChain
-// -----------------------------------------------------------------------------
-
-void* GetAndroidNativeWindow() {
-    if (g_window == nullptr) {
+ANativeWindow* AcquireLiveNativeWindow() {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (env == nullptr || activity == nullptr) {
         return nullptr;
     }
-    const SDL_PropertiesID props = SDL_GetWindowProperties(g_window);
-    if (props == 0) {
-        return nullptr;
+
+    ANativeWindow* win = nullptr;
+    jclass actCls = env->GetObjectClass(activity);
+    jmethodID getSurf = actCls != nullptr
+        ? env->GetStaticMethodID(actCls, "getNativeSurface", "()Landroid/view/Surface;")
+        : nullptr;
+
+    jobject surface = nullptr;
+    if (getSurf != nullptr) {
+        surface = env->CallStaticObjectMethod(actCls, getSurf);
     }
-    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        surface = nullptr;
+    }
+
+    if (surface != nullptr) {
+        bool valid = true;
+        jclass surfCls = env->GetObjectClass(surface);
+        jmethodID isValid = surfCls != nullptr
+            ? env->GetMethodID(surfCls, "isValid", "()Z")
+            : nullptr;
+
+        if (isValid != nullptr) {
+            valid = (env->CallBooleanMethod(surface, isValid) == JNI_TRUE);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                valid = false;
+            }
+        }
+        if (surfCls != nullptr) {
+            env->DeleteLocalRef(surfCls);
+        }
+        if (valid) {
+            win = ANativeWindow_fromSurface(env, surface);
+        }
+        env->DeleteLocalRef(surface);
+    }
+
+    if (actCls != nullptr) {
+        env->DeleteLocalRef(actCls);
+    }
+    env->DeleteLocalRef(activity);
+    return win;
 }
 
 void UpdateDisplayRefreshRate(bool force = false) {
@@ -276,7 +296,15 @@ void DestroySwapChain() {
         g_engine->flushAndWait();
         g_swap_chain = nullptr;
     }
-    g_last_native_window = nullptr;
+    if (g_held_native_window != nullptr) {
+        ANativeWindow_release(g_held_native_window);
+        g_held_native_window = nullptr;
+    }
+    {
+        std::lock_guard lock(g_pause_mutex);
+        g_swapchain_active.store(false, std::memory_order_release);
+    }
+    g_pause_cv.notify_all();
 }
 
 bool EnsureSwapChain() {
@@ -284,24 +312,98 @@ bool EnsureSwapChain() {
         return false;
     }
 
-    void* native = GetAndroidNativeWindow();
-    if (native == nullptr) {
+    if (g_swap_chain != nullptr && !g_surface_dirty.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    ANativeWindow* fresh = AcquireLiveNativeWindow();
+    if (fresh == nullptr) {
         return false;
     }
 
-    if (g_swap_chain != nullptr && native == g_last_native_window) {
+    if (g_swap_chain != nullptr && fresh == g_held_native_window) {
+        ANativeWindow_release(fresh);
+        g_surface_dirty.store(false, std::memory_order_release);
         return true;
     }
 
     DestroySwapChain();
 
-    g_swap_chain = g_engine->createSwapChain(native);
+    g_swap_chain = g_engine->createSwapChain(fresh);
     if (g_swap_chain == nullptr) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: Filament createSwapChain failed.");
+        ANativeWindow_release(fresh);
         return false;
     }
 
-    g_last_native_window = native;
+    g_held_native_window = fresh;
+    g_surface_dirty.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(g_pause_mutex);
+        g_swapchain_active.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Android UI-Thread Event Watch (Synchronously Tears Down SwapChain Before Surface Destroy)
+// -----------------------------------------------------------------------------
+
+bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
+    if (event == nullptr) {
+        return true;
+    }
+
+    switch (event->type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            g_paused.store(true, std::memory_order_release);
+            g_surface_dirty.store(true, std::memory_order_release);
+
+            if (std::this_thread::get_id() == g_main_thread_id) {
+                DestroySwapChain();
+            } else if (g_swapchain_active.load(std::memory_order_acquire)) {
+                // Wake main thread so it releases Filament SwapChain BEFORE Android kills the Surface
+                SDL_Event wake{};
+                wake.type = SDL_EVENT_USER;
+                SDL_PushEvent(&wake);
+
+                std::unique_lock lock(g_pause_mutex);
+                g_pause_cv.wait_for(lock, std::chrono::milliseconds(500), [] {
+                    return !g_swapchain_active.load(std::memory_order_acquire) ||
+                           !g_running.load(std::memory_order_acquire);
+                });
+            }
+            break;
+
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+            g_paused.store(true, std::memory_order_release);
+            g_surface_dirty.store(true, std::memory_order_release);
+            break;
+
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            g_surface_dirty.store(true, std::memory_order_release);
+            g_paused.store(false, std::memory_order_release);
+            break;
+
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            g_surface_dirty.store(true, std::memory_order_release);
+            break;
+
+        case SDL_EVENT_LOW_MEMORY:
+            g_low_memory.store(true, std::memory_order_release);
+            break;
+
+        case SDL_EVENT_TERMINATING:
+            g_running.store(false, std::memory_order_release);
+            g_pause_cv.notify_all();
+            break;
+
+        default:
+            break;
+    }
     return true;
 }
 
@@ -312,18 +414,12 @@ bool InitFilament() {
         return false;
     }
 
-    if (!EnsureSwapChain()) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: initial SwapChain failed.");
-        return false;
-    }
-
     g_renderer = g_engine->createRenderer();
     if (g_renderer == nullptr) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: Filament createRenderer failed.");
         return false;
     }
 
-    // Match actual hardware refresh rate (60Hz / 90Hz / 120Hz)
     UpdateDisplayRefreshRate(true);
 
     filament::Renderer::FrameRateOptions frameOpts{};
@@ -332,13 +428,14 @@ bool InitFilament() {
     frameOpts.history = 15;
     g_renderer->setFrameRateOptions(frameOpts);
 
-    // Pure black default clear
     filament::Renderer::ClearOptions clearOpts{};
     clearOpts.clearColor = {0.0f, 0.0f, 0.0f, 1.0f};
     clearOpts.clear = true;
     clearOpts.discard = true;
     g_renderer->setClearOptions(clearOpts);
 
+    // Best-effort initial SwapChain; if Surface isn't ready yet, main loop creates it automatically
+    (void)EnsureSwapChain();
     return true;
 }
 
@@ -405,7 +502,6 @@ void InitModules() {
     }
 }
 
-// Reverse order on pause (Apps -> Services), forward order on resume (Services -> Apps)
 void NotifyPause(bool paused) {
     if (paused) {
         for (auto it = g_init_order.rbegin(); it != g_init_order.rend(); ++it) {
@@ -491,8 +587,6 @@ bool IsNonConsumableEvent(Uint32 type) {
     }
 }
 
-// Dispatches top-to-bottom by renderLayer (UI first -> 3D below).
-// Release & window events always pass through so drags never get stuck.
 bool DispatchEvent(const SDL_Event& event) {
     const bool allowConsume = !IsNonConsumableEvent(event.type);
 
@@ -577,20 +671,35 @@ void HandleLifecycleEvent(const SDL_Event& event) {
         case SDL_EVENT_DID_ENTER_BACKGROUND:
         case SDL_EVENT_WILL_ENTER_FOREGROUND:
             g_paused.store(true, std::memory_order_release);
+            g_surface_dirty.store(true, std::memory_order_release);
+            DestroySwapChain();
             if (!g_pause_notified) {
                 g_pause_notified = true;
                 NotifyPause(true);
             }
-            DestroySwapChain();
             break;
 
         case SDL_EVENT_DID_ENTER_FOREGROUND:
+            g_surface_dirty.store(true, std::memory_order_release);
             g_paused.store(false, std::memory_order_release);
             UpdateDisplayRefreshRate();
             if (g_pause_notified) {
                 g_pause_notified = false;
                 NotifyPause(false);
             }
+            break;
+
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            g_surface_dirty.store(true, std::memory_order_release);
+            break;
+
+        case SDL_EVENT_RENDER_DEVICE_RESET:
+        case SDL_EVENT_RENDER_DEVICE_LOST:
+            SDL_Log("Core: graphics surface reset; rebuilding SwapChain.");
+            g_surface_dirty.store(true, std::memory_order_release);
+            DestroySwapChain();
             break;
 
         case SDL_EVENT_LOW_MEMORY:
@@ -602,12 +711,6 @@ void HandleLifecycleEvent(const SDL_Event& event) {
                 g_pause_notified = true;
                 NotifyPause(true);
             }
-            g_running.store(false, std::memory_order_release);
-            break;
-
-        case SDL_EVENT_RENDER_DEVICE_RESET:
-        case SDL_EVENT_RENDER_DEVICE_LOST:
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: GLES device lost/reset.");
             g_running.store(false, std::memory_order_release);
             break;
 
@@ -752,14 +855,18 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 
+    g_main_thread_id = std::this_thread::get_id();
+
     // Clean reset for Android Activity re-entry within the same process
     g_running.store(true, std::memory_order_relaxed);
     g_paused.store(false, std::memory_order_relaxed);
     g_low_memory.store(false, std::memory_order_relaxed);
     g_accept_tasks.store(false, std::memory_order_relaxed);
+    g_swapchain_active.store(false, std::memory_order_relaxed);
+    g_surface_dirty.store(true, std::memory_order_relaxed);
 
     g_window = nullptr;
-    g_last_native_window = nullptr;
+    g_held_native_window = nullptr;
     g_engine = nullptr;
     g_swap_chain = nullptr;
     g_renderer = nullptr;
@@ -776,14 +883,18 @@ int main(int argc, char** argv) {
 
     SDL_SetLogPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO);
 
+    // Crucial: keep main thread unblocked during Android pause so we can
+    // destroy Filament's SwapChain BEFORE Android tears down the Surface.
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: SDL_Init failed: %s", SDL_GetError());
         return 1;
     }
 
     SDL_AddEventWatch(AndroidLifecycleWatch, nullptr);
-    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
 
     // Raw Android window (NO SDL_WINDOW_OPENGL: Filament owns EGL/GLES exclusively)
     SDL_PropertiesID props = SDL_CreateProperties();
@@ -831,8 +942,12 @@ int main(int argc, char** argv) {
         Uint64 lastCounter = SDL_GetPerformanceCounter();
 
         while (g_running.load(std::memory_order_acquire)) {
-            // 0% CPU burn while backgrounded on Android
             if (g_paused.load(std::memory_order_acquire)) {
+                DestroySwapChain();
+                if (!g_pause_notified) {
+                    g_pause_notified = true;
+                    NotifyPause(true);
+                }
                 ProcessPendingLowMemory();
 
                 SDL_Event ev{};
@@ -867,7 +982,6 @@ int main(int argc, char** argv) {
 
                 const bool consumed = DispatchEvent(ev);
 
-                // Android hardware/gesture Back fallback if no module consumed it
                 if (!consumed &&
                     ev.type == SDL_EVENT_KEY_DOWN &&
                     ev.key.key == SDLK_AC_BACK &&
@@ -890,10 +1004,10 @@ int main(int argc, char** argv) {
                 break;
             }
             if (g_paused.load(std::memory_order_acquire)) {
+                DestroySwapChain();
                 continue;
             }
 
-            // High-resolution sub-millisecond timing for 60Hz / 90Hz / 120Hz displays
             const Uint64 nowCounter = SDL_GetPerformanceCounter();
             const double rawDt = nowCounter >= lastCounter
                 ? static_cast<double>(nowCounter - lastCounter) * invFreq
@@ -906,7 +1020,6 @@ int main(int argc, char** argv) {
                 g_fps = g_fps * 0.9f + instFps * 0.1f;
             }
 
-            // Orientation / pixel size / DPI / adaptive refresh-rate detection
             int newW = 0, newH = 0;
             bool metricsChanged = false;
             if (SDL_GetWindowSizeInPixels(g_window, &newW, &newH) &&
@@ -932,13 +1045,12 @@ int main(int argc, char** argv) {
                 RenderModules();
                 g_renderer->endFrame();
             } else {
-                // Avoid tight CPU spin when surface is transitioning or frame is paced
-                SDL_Delay(2);
+                SDL_Delay(4);
             }
         }
     }
 
-    // Strict Safe Teardown: Tasks -> Modules (Reverse) -> Listeners/Services -> Filament -> SDL3
+    // Strict Safe Teardown
     g_running.store(false, std::memory_order_release);
     g_accept_tasks.store(false, std::memory_order_release);
     ClearTasks();
@@ -959,7 +1071,6 @@ int main(int argc, char** argv) {
         SDL_DestroyWindow(g_window);
         g_window = nullptr;
     }
-    g_last_native_window = nullptr;
 
     SDL_Quit();
     return exitCode;
