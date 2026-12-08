@@ -59,7 +59,7 @@ set(FILAMENT_REQUIRED_LIBS
     geometry
 )
 
-# HDR Skybox (GPU) + 3D glTF/GLB Model Loader (stripped if unused via --gc-sections)
+# GPU HDR Skybox + 3D glTF/GLB Model Loader (unused code stripped via --gc-sections)
 set(FILAMENT_OPTIONAL_LIBS
     filament-iblprefilter
     gltfio_core
@@ -202,8 +202,8 @@ if(EXISTS "${CORE_DIR}")
     target_include_directories(main PRIVATE "${CORE_DIR}")
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/material")
-    target_include_directories(main PRIVATE "${CMAKE_CURRENT_LIST_DIR}/material")
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/materials")
+    target_include_directories(main PRIVATE "${CMAKE_CURRENT_LIST_DIR}/materials")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/third_party")
@@ -212,7 +212,7 @@ endif()
 
 target_compile_definitions(main PRIVATE RMLUI_SDL_VERSION_MAJOR=3)
 
-# Clean warnings + dead-code stripping on app code only (zero spam on SDL3/RmlUi)
+# Clean warnings + dead-code stripping on app code only
 target_compile_options(
     main
     PRIVATE
@@ -222,7 +222,7 @@ target_compile_options(
     -fdata-sections
 )
 
-# Android 15/16+ 16KB page size, dead-code GC, and hidden static archive symbols
+# Android 15/16+ 16KB ELF page alignment, dead-code GC, and hidden static archive symbols
 target_link_options(
     main
     PRIVATE
