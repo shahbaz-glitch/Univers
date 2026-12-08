@@ -974,20 +974,19 @@ jobs:
           EOF
 
       # ============================================================
-      # 9. ADAPTIVE ICON (ultron.png — SAFE IF NOT PRESENT)
+      # 9. ADAPTIVE + LEGACY LAUNCHER ICON (assets/ultron.png)
       # ============================================================
 
-      - name: Generate adaptive icon (ultron.png)
+      - name: Generate adaptive icon (assets/ultron.png)
         shell: bash
         run: |
           set -euo pipefail
 
           ICON_SOURCE=""
           for candidate in \
-            "${GITHUB_WORKSPACE}/ultron.png" \
             "${GITHUB_WORKSPACE}/assets/ultron.png" \
             "${GITHUB_WORKSPACE}/.github/assets/ultron.png" \
-            "${GITHUB_WORKSPACE}/ui/ultron.png"; do
+            "${GITHUB_WORKSPACE}/ultron.png"; do
             if [[ -f "${candidate}" ]]; then
               ICON_SOURCE="${candidate}"
               break
@@ -995,7 +994,8 @@ jobs:
           done
 
           if [[ -z "${ICON_SOURCE}" ]]; then
-            echo "No ultron.png found; keeping default SDL launcher icon."
+            echo "No assets/ultron.png found; keeping default SDL launcher icon."
+            echo "HAS_CUSTOM_ICON=false" >> "${GITHUB_ENV}"
             exit 0
           fi
 
@@ -1010,19 +1010,26 @@ jobs:
           fi
 
           ICON_WORK="${RUNNER_TEMP}/ultron-icon"
+          RES_DIR="${ANDROID_PROJECT}/app/src/main/res"
           rm -rf "${ICON_WORK}"
           mkdir -p \
             "${ICON_WORK}" \
-            "${ANDROID_PROJECT}/app/src/main/res/drawable-nodpi" \
-            "${ANDROID_PROJECT}/app/src/main/res/mipmap-anydpi-v26"
+            "${RES_DIR}/drawable-nodpi" \
+            "${RES_DIR}/mipmap-anydpi-v26" \
+            "${RES_DIR}/mipmap-mdpi" \
+            "${RES_DIR}/mipmap-hdpi" \
+            "${RES_DIR}/mipmap-xhdpi" \
+            "${RES_DIR}/mipmap-xxhdpi" \
+            "${RES_DIR}/mipmap-xxxhdpi"
 
+          # Adaptive icon foreground (Android 8+)
           "${MAGICK}" "${ICON_SOURCE}" -resize 720x720 "${ICON_WORK}/fg.png"
           "${MAGICK}" -size 1080x1080 xc:none "${ICON_WORK}/canvas.png"
           "${MAGICK}" "${ICON_WORK}/canvas.png" "${ICON_WORK}/fg.png" \
             -gravity center -composite \
-            "${ANDROID_PROJECT}/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png"
+            "${RES_DIR}/drawable-nodpi/ic_launcher_foreground.png"
 
-          cat > "${ANDROID_PROJECT}/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          cat > "${RES_DIR}/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
               <background android:drawable="@android:color/black" />
@@ -1030,7 +1037,15 @@ jobs:
           </adaptive-icon>
           EOF
 
-          echo "Adaptive icon generated from ${ICON_SOURCE}."
+          # Replace all legacy mipmap PNGs too (so Recents & all OEM launchers show ultron.png)
+          "${MAGICK}" "${ICON_SOURCE}" -resize 48x48   -background black -gravity center -extent 48x48   "${RES_DIR}/mipmap-mdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 72x72   -background black -gravity center -extent 72x72   "${RES_DIR}/mipmap-hdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 96x96   -background black -gravity center -extent 96x96   "${RES_DIR}/mipmap-xhdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 144x144 -background black -gravity center -extent 144x144 "${RES_DIR}/mipmap-xxhdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 192x192 -background black -gravity center -extent 192x192 "${RES_DIR}/mipmap-xxxhdpi/ic_launcher.png"
+
+          echo "HAS_CUSTOM_ICON=true" >> "${GITHUB_ENV}"
+          echo "Adaptive + legacy icons generated from: ${ICON_SOURCE}"
 
       # ============================================================
       # 10. ANDROID MANIFEST (CAMERA + VIBRATE + ULTRON ACTIVITY)
@@ -1072,7 +1087,7 @@ jobs:
                       android:name="com.shahbazglitch.ultron.UltronActivity"
                       android:label="@string/app_name"
                       android:alwaysRetainTaskState="true"
-                      android:launchMode="singleInstance"
+                      android:launchMode="singleTask"
                       android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
                       android:preferMinimalPostProcessing="true"
                       android:windowSoftInputMode="adjustNothing"
@@ -1254,7 +1269,7 @@ jobs:
           grep -q "application-label:'${APP_NAME}'" "${BADGING}"
           grep -q "native-code: '${ANDROID_ABI}'" "${BADGING}"
           grep -q "uses-gl-es: '0x30002'" "${BADGING}"
-          grep -q "sdkVersion:'${ANDROID_MIN_SDK}'" "${BADGING}"
+          grep -Eq "(sdkVersion|minSdkVersion):'${ANDROID_MIN_SDK}'" "${BADGING}"
           grep -q "targetSdkVersion:'${ANDROID_API}'" "${BADGING}"
           grep -q "android.permission.CAMERA" "${BADGING}"
 
@@ -1263,6 +1278,10 @@ jobs:
           grep -Fqx "lib/${ANDROID_ABI}/libmain.so" "${APK_CONTENTS}"
           grep -Fqx "lib/${ANDROID_ABI}/libSDL3.so" "${APK_CONTENTS}"
           grep -Fqx "lib/${ANDROID_ABI}/libc++_shared.so" "${APK_CONTENTS}"
+
+          if [[ "${HAS_CUSTOM_ICON:-false}" == "true" ]]; then
+            grep -Fqx "res/mipmap-anydpi-v26/ic_launcher.xml" "${APK_CONTENTS}"
+          fi
 
           if [[ "${HAS_RML_MAT:-false}" == "true" ]]; then
             grep -Fqx "assets/materials/rml_ui.filamat" "${APK_CONTENTS}"
