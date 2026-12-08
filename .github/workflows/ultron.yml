@@ -41,7 +41,6 @@ jobs:
   build-android:
     name: Build Ultron
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
 
     steps:
       # ============================================================
@@ -133,11 +132,12 @@ jobs:
           sudo apt-get install -y clang lld libc++-dev libc++abi-dev ninja-build
 
           FILAMENT_SRC="${RUNNER_TEMP}/filament-src"
-          FILAMENT_HOST_BUILD="${RUNNER_TEMP}/filament-host-build"
-          FILAMENT_ANDROID_BUILD="${RUNNER_TEMP}/filament-android-build"
+          FILAMENT_HOST_REL="out/cmake-release"
+          FILAMENT_HOST_BUILD="${FILAMENT_SRC}/${FILAMENT_HOST_REL}"
+          FILAMENT_ANDROID_BUILD="${FILAMENT_SRC}/out/cmake-android-release"
           NDK_TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
 
-          rm -rf "${FILAMENT_SRC}" "${FILAMENT_HOST_BUILD}" "${FILAMENT_ANDROID_BUILD}" "${FILAMENT_CACHE}"
+          rm -rf "${FILAMENT_SRC}" "${FILAMENT_CACHE}"
           mkdir -p "${FILAMENT_CACHE}/bin"
 
           git clone \
@@ -146,6 +146,7 @@ jobs:
             "https://github.com/google/filament.git" \
             "${FILAMENT_SRC}"
 
+          # Build host shader/resource tools inside source tree so relative IMPORT_EXECUTABLES_DIR resolves cleanly
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_HOST_BUILD}" \
@@ -161,6 +162,9 @@ jobs:
             --target matc resgen cmgen uberz \
             --parallel "$(nproc)"
 
+          test -f "${FILAMENT_HOST_BUILD}/ImportExecutables-Release.cmake"
+
+          # Cross-compile Filament for Android arm64-v8a (OpenGL ES 3.2 only, c++_shared)
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_ANDROID_BUILD}" \
@@ -169,7 +173,7 @@ jobs:
             -DANDROID_ABI="${ANDROID_ABI}" \
             -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
             -DANDROID_STL=c++_shared \
-            -DIMPORT_EXECUTABLES_DIR="${FILAMENT_HOST_BUILD}" \
+            -DIMPORT_EXECUTABLES_DIR="${FILAMENT_HOST_REL}" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_SUPPORTS_VULKAN=OFF \
@@ -186,16 +190,22 @@ jobs:
           cp "${MATC_BIN}" "${FILAMENT_CACHE}/bin/matc"
           chmod +x "${FILAMENT_CACHE}/bin/matc"
 
-          if [[ ! -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a" && -f "${FILAMENT_CACHE}/lib/libfilament.a" ]]; then
+          # Normalize lib layout to lib/<ANDROID_ABI> regardless of whether Filament installed into lib/ or lib/aarch64/
+          if [[ ! -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a" ]]; then
+            FOUND_LIB_FILE="$(find "${FILAMENT_CACHE}/lib" -type f -name 'libfilament.a' -print -quit)"
+            test -n "${FOUND_LIB_FILE}"
+            FOUND_LIB_DIR="$(dirname "${FOUND_LIB_FILE}")"
             mkdir -p "${FILAMENT_CACHE}/lib/${ANDROID_ABI}"
-            mv "${FILAMENT_CACHE}/lib/"*.a "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/"
+            if [[ "${FOUND_LIB_DIR}" != "${FILAMENT_CACHE}/lib/${ANDROID_ABI}" ]]; then
+              mv "${FOUND_LIB_DIR}/"*.a "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/"
+            fi
           fi
 
           test -f "${FILAMENT_CACHE}/include/filament/Engine.h"
           test -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a"
           test -x "${FILAMENT_CACHE}/bin/matc"
 
-          rm -rf "${FILAMENT_SRC}" "${FILAMENT_HOST_BUILD}" "${FILAMENT_ANDROID_BUILD}"
+          rm -rf "${FILAMENT_SRC}"
           echo "Filament ${FILAMENT_TAG} (${ANDROID_ABI}, c++_shared) ready."
 
       # ============================================================
