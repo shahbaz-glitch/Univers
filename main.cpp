@@ -47,6 +47,7 @@ std::atomic_bool g_paused{false};
 std::atomic_bool g_low_memory{false};
 std::atomic_bool g_accept_tasks{false};
 std::atomic_bool g_swapchain_active{false};
+std::atomic_bool g_surface_busy{false};
 std::atomic_bool g_surface_dirty{true};
 
 std::thread::id g_main_thread_id{};
@@ -256,6 +257,11 @@ ANativeWindow* AcquireLiveNativeWindow() {
         }
         if (valid) {
             win = ANativeWindow_fromSurface(env, surface);
+            if (win != nullptr &&
+                (ANativeWindow_getWidth(win) <= 0 || ANativeWindow_getHeight(win) <= 0)) {
+                ANativeWindow_release(win);
+                win = nullptr;
+            }
         }
         env->DeleteLocalRef(surface);
     }
@@ -308,31 +314,57 @@ void DestroySwapChain() {
 }
 
 bool EnsureSwapChain() {
-    if (g_engine == nullptr || g_paused.load(std::memory_order_acquire)) {
+    if (g_engine == nullptr) {
         return false;
     }
 
-    if (g_swap_chain != nullptr && !g_surface_dirty.load(std::memory_order_acquire)) {
-        return true;
+    {
+        std::lock_guard lock(g_pause_mutex);
+        if (g_paused.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (g_swap_chain != nullptr && !g_surface_dirty.load(std::memory_order_acquire)) {
+            return true;
+        }
+        g_surface_busy.store(true, std::memory_order_release);
     }
+
+    auto finishBusy = []() {
+        std::lock_guard lock(g_pause_mutex);
+        g_surface_busy.store(false, std::memory_order_release);
+        g_pause_cv.notify_all();
+    };
 
     ANativeWindow* fresh = AcquireLiveNativeWindow();
     if (fresh == nullptr) {
+        finishBusy();
         return false;
     }
 
     if (g_swap_chain != nullptr && fresh == g_held_native_window) {
         ANativeWindow_release(fresh);
         g_surface_dirty.store(false, std::memory_order_release);
+        finishBusy();
+        if (g_paused.load(std::memory_order_acquire)) {
+            DestroySwapChain();
+            return false;
+        }
         return true;
     }
 
     DestroySwapChain();
 
+    if (g_paused.load(std::memory_order_acquire)) {
+        ANativeWindow_release(fresh);
+        finishBusy();
+        return false;
+    }
+
     g_swap_chain = g_engine->createSwapChain(fresh);
     if (g_swap_chain == nullptr) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: Filament createSwapChain failed.");
         ANativeWindow_release(fresh);
+        finishBusy();
         return false;
     }
 
@@ -341,7 +373,15 @@ bool EnsureSwapChain() {
     {
         std::lock_guard lock(g_pause_mutex);
         g_swapchain_active.store(true, std::memory_order_release);
+        g_surface_busy.store(false, std::memory_order_release);
     }
+
+    if (g_paused.load(std::memory_order_acquire)) {
+        DestroySwapChain();
+        return false;
+    }
+
+    g_pause_cv.notify_all();
     return true;
 }
 
@@ -357,22 +397,32 @@ bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
     switch (event->type) {
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
-            g_paused.store(true, std::memory_order_release);
-            g_surface_dirty.store(true, std::memory_order_release);
-
             if (std::this_thread::get_id() == g_main_thread_id) {
+                g_paused.store(true, std::memory_order_release);
+                g_surface_dirty.store(true, std::memory_order_release);
                 DestroySwapChain();
-            } else if (g_swapchain_active.load(std::memory_order_acquire)) {
-                // Wake main thread so it releases Filament SwapChain BEFORE Android kills the Surface
-                SDL_Event wake{};
-                wake.type = SDL_EVENT_USER;
-                SDL_PushEvent(&wake);
-
+            } else {
                 std::unique_lock lock(g_pause_mutex);
-                g_pause_cv.wait_for(lock, std::chrono::milliseconds(500), [] {
-                    return !g_swapchain_active.load(std::memory_order_acquire) ||
-                           !g_running.load(std::memory_order_acquire);
-                });
+                g_paused.store(true, std::memory_order_release);
+                g_surface_dirty.store(true, std::memory_order_release);
+
+                const bool needWait =
+                    g_swapchain_active.load(std::memory_order_acquire) ||
+                    g_surface_busy.load(std::memory_order_acquire);
+
+                if (needWait) {
+                    lock.unlock();
+                    SDL_Event wake{};
+                    wake.type = SDL_EVENT_USER;
+                    SDL_PushEvent(&wake);
+                    lock.lock();
+
+                    g_pause_cv.wait_for(lock, std::chrono::milliseconds(500), [] {
+                        return (!g_swapchain_active.load(std::memory_order_acquire) &&
+                                !g_surface_busy.load(std::memory_order_acquire)) ||
+                               !g_running.load(std::memory_order_acquire);
+                    });
+                }
             }
             break;
 
@@ -399,6 +449,11 @@ bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
         case SDL_EVENT_TERMINATING:
             g_running.store(false, std::memory_order_release);
             g_pause_cv.notify_all();
+            {
+                SDL_Event wake{};
+                wake.type = SDL_EVENT_USER;
+                SDL_PushEvent(&wake);
+            }
             break;
 
         default:
@@ -695,6 +750,11 @@ void HandleLifecycleEvent(const SDL_Event& event) {
             g_surface_dirty.store(true, std::memory_order_release);
             break;
 
+        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            UpdateDisplayRefreshRate();
+            break;
+
         case SDL_EVENT_RENDER_DEVICE_RESET:
         case SDL_EVENT_RENDER_DEVICE_LOST:
             SDL_Log("Core: graphics surface reset; rebuilding SwapChain.");
@@ -740,10 +800,10 @@ filament::Renderer* renderer(){ return g_renderer; }
 Rml::Context* rml()           { return g_rml; }
 
 void setRml(Rml::Context* ctx) {
-    if (ctx == nullptr) {
+    if (ctx != g_rml) {
         ClearAllListeners();
+        g_rml = ctx;
     }
-    g_rml = ctx;
 }
 
 int width()         { return g_width; }
@@ -752,7 +812,15 @@ float dpi()         { return g_dpi; }
 float fps()         { return g_fps; }
 float refreshRate() { return g_refresh_rate; }
 bool running()      { return g_running.load(std::memory_order_acquire); }
-void quit()         { g_running.store(false, std::memory_order_release); }
+
+void quit() {
+    if (g_running.exchange(false, std::memory_order_acq_rel)) {
+        g_pause_cv.notify_all();
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        SDL_PushEvent(&wake);
+    }
+}
 
 Rml::Element* el(const char* id) {
     if (g_rml == nullptr || id == nullptr || id[0] == '\0') {
@@ -863,6 +931,7 @@ int main(int argc, char** argv) {
     g_low_memory.store(false, std::memory_order_relaxed);
     g_accept_tasks.store(false, std::memory_order_relaxed);
     g_swapchain_active.store(false, std::memory_order_relaxed);
+    g_surface_busy.store(false, std::memory_order_relaxed);
     g_surface_dirty.store(true, std::memory_order_relaxed);
 
     g_window = nullptr;
@@ -953,12 +1022,12 @@ int main(int argc, char** argv) {
                 SDL_Event ev{};
                 if (SDL_WaitEvent(&ev)) {
                     HandleLifecycleEvent(ev);
-                    (void)DispatchEvent(ev);
-
-                    if (ev.type == SDL_EVENT_QUIT) {
+                    if (ev.type == SDL_EVENT_QUIT || !g_running.load(std::memory_order_acquire)) {
                         g_running.store(false, std::memory_order_release);
                         break;
                     }
+                    (void)DispatchEvent(ev);
+
                     if (!g_paused.load(std::memory_order_acquire)) {
                         lastCounter = SDL_GetPerformanceCounter();
                     }
@@ -1041,11 +1110,13 @@ int main(int argc, char** argv) {
 
             UpdateModules(dt);
 
-            if (EnsureSwapChain() && g_renderer->beginFrame(g_swap_chain)) {
+            if (!EnsureSwapChain()) {
+                SDL_Delay(8);
+            } else if (g_renderer->beginFrame(g_swap_chain)) {
                 RenderModules();
                 g_renderer->endFrame();
             } else {
-                SDL_Delay(4);
+                SDL_Delay(1);
             }
         }
     }
