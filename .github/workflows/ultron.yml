@@ -120,7 +120,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.FILAMENT_CACHE }}
-          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v1
+          key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
 
       - name: Prepare Filament (Android GLES + matc)
         if: steps.cache-filament.outputs.cache-hit != 'true'
@@ -129,7 +129,15 @@ jobs:
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y clang lld libc++-dev libc++abi-dev ninja-build
+          sudo apt-get install -y \
+            clang \
+            lld \
+            libc++-dev \
+            libc++abi-dev \
+            ninja-build \
+            libgl-dev \
+            libx11-dev \
+            libxcb1-dev
 
           FILAMENT_SRC="${RUNNER_TEMP}/filament-src"
           FILAMENT_HOST_REL="out/cmake-release"
@@ -146,8 +154,7 @@ jobs:
             "https://github.com/google/filament.git" \
             "${FILAMENT_SRC}"
 
-          # Build host shader/resource tools with IMPORT_EXECUTABLES_DIR set so
-          # ImportExecutables-Release.cmake is exported into out/cmake-release/
+          # Build only the host shader/resource tools needed by Android cross-compilation
           cmake -G Ninja \
             -S "${FILAMENT_SRC}" \
             -B "${FILAMENT_HOST_BUILD}" \
@@ -161,14 +168,19 @@ jobs:
             -DFILAMENT_SUPPORTS_OPENGL=ON
 
           cmake --build "${FILAMENT_HOST_BUILD}" \
-            --target matc resgen cmgen filamesh uberz glslminifier \
+            --target matc resgen cmgen uberz glslminifier \
             --parallel "$(nproc)"
 
-          if [[ ! -f "${FILAMENT_HOST_BUILD}/ImportExecutables-Release.cmake" ]]; then
-            echo "ERROR: ImportExecutables-Release.cmake not found in ${FILAMENT_HOST_BUILD}"
-            find "${FILAMENT_SRC}" -maxdepth 3 -name 'ImportExecutables*.cmake' -print || true
+          # Auto-detect exact relative directory where Filament wrote ImportExecutables-Release.cmake
+          IMPORT_FILE="$(find "${FILAMENT_SRC}" -maxdepth 4 -type f -name 'ImportExecutables-Release.cmake' -print -quit)"
+          if [[ -z "${IMPORT_FILE}" ]]; then
+            echo "ERROR: ImportExecutables-Release.cmake not found under ${FILAMENT_SRC}"
+            find "${FILAMENT_SRC}" -maxdepth 4 -name 'ImportExecutables*.cmake' -print || true
             exit 1
           fi
+          IMPORT_DIR_ABS="$(dirname "${IMPORT_FILE}")"
+          IMPORT_DIR_REL="${IMPORT_DIR_ABS#${FILAMENT_SRC}/}"
+          echo "Using IMPORT_EXECUTABLES_DIR=${IMPORT_DIR_REL}"
 
           # Cross-compile Filament for Android arm64-v8a (OpenGL ES 3.2 only, c++_shared)
           cmake -G Ninja \
@@ -179,7 +191,7 @@ jobs:
             -DANDROID_ABI="${ANDROID_ABI}" \
             -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
             -DANDROID_STL=c++_shared \
-            -DIMPORT_EXECUTABLES_DIR="${FILAMENT_HOST_REL}" \
+            -DIMPORT_EXECUTABLES_DIR="${IMPORT_DIR_REL}" \
             -DFILAMENT_SKIP_SAMPLES=ON \
             -DFILAMENT_SKIP_SDL2=ON \
             -DFILAMENT_SUPPORTS_VULKAN=OFF \
@@ -196,7 +208,7 @@ jobs:
           cp "${MATC_BIN}" "${FILAMENT_CACHE}/bin/matc"
           chmod +x "${FILAMENT_CACHE}/bin/matc"
 
-          # Normalize lib layout to lib/<ANDROID_ABI> regardless of whether Filament installed into lib/ or lib/aarch64/
+          # Normalize lib layout to lib/<ANDROID_ABI> (handles lib/ or lib/aarch64/)
           if [[ ! -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a" ]]; then
             FOUND_LIB_FILE="$(find "${FILAMENT_CACHE}/lib" -type f -name 'libfilament.a' -print -quit)"
             test -n "${FOUND_LIB_FILE}"
@@ -791,6 +803,8 @@ jobs:
           org.gradle.parallel=true
           EOF
 
+          # Remove any template styles.xml overrides (e.g. values-v28) before writing our AppTheme
+          rm -f "${ANDROID_PROJECT}/app/src/main/res/values"*/styles.xml
           mkdir -p "${ANDROID_PROJECT}/app/src/main/res/values"
 
           cat > "${ANDROID_PROJECT}/app/src/main/res/values/strings.xml" <<EOF
