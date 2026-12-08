@@ -672,10 +672,10 @@ jobs:
           PYEOF
 
       # ============================================================
-      # 8. CONFIGURE GRADLE PROJECT (c++_shared + FILAMENT + UI CACHE)
+      # 8. CONFIGURE GRADLE, PURE-BLACK STATUS-BAR THEME & ULTRON ACTIVITY (FILE PICKER)
       # ============================================================
 
-      - name: Configure Gradle project
+      - name: Configure Gradle project, AppTheme & UltronActivity
         shell: bash
         run: |
           set -euo pipefail
@@ -776,26 +776,149 @@ jobs:
           EOF
 
           mkdir -p "${ANDROID_PROJECT}/app/src/main/res/values"
+
           cat > "${ANDROID_PROJECT}/app/src/main/res/values/strings.xml" <<EOF
           <resources>
               <string name="app_name">${APP_NAME}</string>
           </resources>
           EOF
 
+          # Pure black window with visible battery/time status bar (white icons on black).
+          # 3D engine module can toggle fullscreen anytime via SDL_SetWindowFullscreen().
+          cat > "${ANDROID_PROJECT}/app/src/main/res/values/styles.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.NoTitleBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:colorBackground">@android:color/black</item>
+                  <item name="android:windowNoTitle">true</item>
+                  <item name="android:windowActionBar">false</item>
+                  <item name="android:windowFullscreen">false</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          EOF
+
+          # UltronActivity: extends SDLActivity with universal SAF File/Gallery Picker (no storage permission needed)
+          JAVA_PKG_DIR="${ANDROID_PROJECT}/app/src/main/java/com/shahbazglitch/ultron"
+          mkdir -p "${JAVA_PKG_DIR}"
+
+          cat > "${JAVA_PKG_DIR}/UltronActivity.java" <<'EOF'
+          package com.shahbazglitch.ultron;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.OpenableColumns;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class UltronActivity extends SDLActivity {
+              private static final int REQ_PICK_FILE = 49102;
+
+              private static native void nativeOnFilePicked(String path);
+
+              public void openFilePicker(final String mimeType) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              String safeMime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "*/*";
+                              intent.setType(safeMime);
+                              startActivityForResult(intent, REQ_PICK_FILE);
+                          } catch (Exception e) {
+                              nativeOnFilePicked("");
+                          }
+                      }
+                  });
+              }
+
+              private String resolveFileName(Uri uri) {
+                  String name = "picked_file";
+                  try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                      if (cursor != null && cursor.moveToFirst()) {
+                          int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0) {
+                              String display = cursor.getString(idx);
+                              if (display != null && !display.trim().isEmpty()) {
+                                  name = display.trim();
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return name.replaceAll("[^a-zA-Z0-9._-]", "_");
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  if (requestCode == REQ_PICK_FILE) {
+                      if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                          nativeOnFilePicked("");
+                          return;
+                      }
+                      final Uri uri = data.getData();
+                      new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              String resultPath = "";
+                              try {
+                                  File outDir = new File(getCacheDir(), "picked");
+                                  if (!outDir.exists()) {
+                                      outDir.mkdirs();
+                                  }
+                                  String safeName = System.currentTimeMillis() + "_" + resolveFileName(uri);
+                                  File outFile = new File(outDir, safeName);
+                                  try (InputStream in = getContentResolver().openInputStream(uri);
+                                       OutputStream out = new FileOutputStream(outFile)) {
+                                      if (in != null) {
+                                          byte[] buf = new byte[65536];
+                                          int n;
+                                          while ((n = in.read(buf)) > 0) {
+                                              out.write(buf, 0, n);
+                                          }
+                                          out.flush();
+                                          resultPath = outFile.getAbsolutePath();
+                                      }
+                                  }
+                              } catch (Exception ignored) {
+                                  resultPath = "";
+                              }
+                              nativeOnFilePicked(resultPath);
+                          }
+                      }, "UltronFileCopy").start();
+                      return;
+                  }
+                  super.onActivityResult(requestCode, resultCode, data);
+              }
+          }
+          EOF
+
       # ============================================================
-      # 9. ADAPTIVE ICON FROM ultron.png (IF PRESENT)
+      # 9. ADAPTIVE ICON (ultron.png — SAFE IF NOT PRESENT)
       # ============================================================
 
-      - name: Generate adaptive icon (if ultron.png exists)
+      - name: Generate adaptive icon (ultron.png)
         shell: bash
         run: |
           set -euo pipefail
 
           ICON_SOURCE=""
           for candidate in \
+            "${GITHUB_WORKSPACE}/ultron.png" \
             "${GITHUB_WORKSPACE}/assets/ultron.png" \
             "${GITHUB_WORKSPACE}/.github/assets/ultron.png" \
-            "${GITHUB_WORKSPACE}/ultron.png"; do
+            "${GITHUB_WORKSPACE}/ui/ultron.png"; do
             if [[ -f "${candidate}" ]]; then
               ICON_SOURCE="${candidate}"
               break
@@ -803,7 +926,7 @@ jobs:
           done
 
           if [[ -z "${ICON_SOURCE}" ]]; then
-            echo "No ultron.png supplied; keeping default SDL launcher icon."
+            echo "No ultron.png found; keeping default SDL launcher icon."
             exit 0
           fi
 
@@ -833,7 +956,7 @@ jobs:
           cat > "${ANDROID_PROJECT}/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@android:color/transparent" />
+              <background android:drawable="@android:color/black" />
               <foreground android:drawable="@drawable/ic_launcher_foreground" />
           </adaptive-icon>
           EOF
@@ -841,7 +964,7 @@ jobs:
           echo "Adaptive icon generated from ${ICON_SOURCE}."
 
       # ============================================================
-      # 10. ANDROID MANIFEST
+      # 10. ANDROID MANIFEST (CAMERA + VIBRATE + ULTRON ACTIVITY)
       # ============================================================
 
       - name: Generate Android manifest
@@ -858,12 +981,14 @@ jobs:
               android:installLocation="auto">
 
               <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+              <uses-feature android:name="android.hardware.camera.any" android:required="false" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
               <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
               <uses-feature android:name="android.hardware.gamepad" android:required="false" />
               <uses-feature android:name="android.hardware.usb.host" android:required="false" />
               <uses-feature android:name="android.hardware.type.pc" android:required="false" />
 
+              <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.VIBRATE" />
 
               <application
@@ -875,7 +1000,7 @@ jobs:
                   android:enableOnBackInvokedCallback="false">
 
                   <activity
-                      android:name="org.libsdl.app.SDLActivity"
+                      android:name="com.shahbazglitch.ultron.UltronActivity"
                       android:label="@string/app_name"
                       android:alwaysRetainTaskState="true"
                       android:launchMode="singleInstance"
@@ -897,7 +1022,7 @@ jobs:
           EOF
 
       # ============================================================
-      # 11. STAGE SOURCES, ASSETS & AUTO-COMPILE MATERIALS (.mat -> .filamat)
+      # 11. STAGE SOURCES, ASSETS & AUTO-COMPILE MATERIALS (materials/*.mat)
       # ============================================================
 
       - name: Stage native sources, assets & compile Filament materials
@@ -944,16 +1069,16 @@ jobs:
             cp -a "${SOURCE_CORE}/." "${NATIVE_DIR}/core/"
           fi
 
+          if SOURCE_ACTION="$(find_dir "${GITHUB_WORKSPACE}/action" "${GITHUB_WORKSPACE}/.github/action")"; then
+            cp -a "${SOURCE_ACTION}/." "${NATIVE_DIR}/action/"
+          fi
+
           if SOURCE_TP="$(find_dir "${GITHUB_WORKSPACE}/third_party")"; then
             cp -a "${SOURCE_TP}/." "${NATIVE_DIR}/third_party/"
           fi
           if [[ ! -f "${NATIVE_DIR}/third_party/stb_image.h" ]]; then
             curl -fsSL "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h" \
               -o "${NATIVE_DIR}/third_party/stb_image.h"
-          fi
-
-          if SOURCE_ACTION="$(find_dir "${GITHUB_WORKSPACE}/action" "${GITHUB_WORKSPACE}/.github/action")"; then
-            cp -a "${SOURCE_ACTION}/." "${NATIVE_DIR}/action/"
           fi
 
           if SOURCE_UI="$(find_dir "${GITHUB_WORKSPACE}/ui" "${GITHUB_WORKSPACE}/.github/ui")"; then
@@ -967,19 +1092,24 @@ jobs:
           MATC="${FILAMENT_CACHE}/bin/matc"
           test -x "${MATC}"
 
+          HAS_RML_MAT="false"
           if SOURCE_MATS="$(find_dir "${GITHUB_WORKSPACE}/materials" "${GITHUB_WORKSPACE}/.github/materials")"; then
             while IFS= read -r -d '' MAT_FILE; do
               BASE="$(basename "${MAT_FILE}" .mat)"
+              if [[ "${BASE}" == "rml_ui" ]]; then
+                HAS_RML_MAT="true"
+              fi
               echo "Compiling material: ${BASE}.mat -> ${BASE}.filamat"
               "${MATC}" \
                 --platform=mobile \
                 --api=opengl \
-                --optimize \
                 -o "${ASSETS_MATS}/${BASE}.filamat" \
                 "${MAT_FILE}"
+              test -f "${ASSETS_MATS}/${BASE}.filamat"
             done < <(find "${SOURCE_MATS}" -maxdepth 2 -type f -name '*.mat' -print0)
           fi
 
+          echo "HAS_RML_MAT=${HAS_RML_MAT}" >> "${GITHUB_ENV}"
           echo "Staging & material compilation: PASSED"
 
       # ============================================================
@@ -996,8 +1126,14 @@ jobs:
           test -f "${NATIVE_DIR}/main.cpp"
           test -f "${NATIVE_DIR}/api.h"
           test -f "${NATIVE_DIR}/third_party/stb_image.h"
+          test -f "${ANDROID_PROJECT}/app/src/main/res/values/styles.xml"
+          test -f "${ANDROID_PROJECT}/app/src/main/java/com/shahbazglitch/ultron/UltronActivity.java"
           test -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a"
           test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
+
+          if [[ "${HAS_RML_MAT:-false}" == "true" ]]; then
+            test -f "${ANDROID_PROJECT}/app/src/main/assets/materials/rml_ui.filamat"
+          fi
 
           grep -q 'Filament::Core' "${NATIVE_DIR}/CMakeLists.txt"
           grep -q 'RMLUI_SDL_VERSION_MAJOR=3' "${NATIVE_DIR}/CMakeLists.txt"
@@ -1038,8 +1174,12 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/artifacts"
           cp "${APK}" "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
 
-          "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt2" \
-            dump badging "${APK}" | tee "${BADGING}"
+          AAPT_BIN="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt2"
+          if [[ ! -x "${AAPT_BIN}" ]]; then
+            AAPT_BIN="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt"
+          fi
+
+          "${AAPT_BIN}" dump badging "${APK}" | tee "${BADGING}"
 
           grep -q "package: name='${APPLICATION_ID}'" "${BADGING}"
           grep -q "application-label:'${APP_NAME}'" "${BADGING}"
@@ -1047,12 +1187,17 @@ jobs:
           grep -q "uses-gl-es: '0x30002'" "${BADGING}"
           grep -q "sdkVersion:'${ANDROID_MIN_SDK}'" "${BADGING}"
           grep -q "targetSdkVersion:'${ANDROID_API}'" "${BADGING}"
+          grep -q "android.permission.CAMERA" "${BADGING}"
 
           unzip -Z1 "${APK}" > "${APK_CONTENTS}"
 
           grep -Fqx "lib/${ANDROID_ABI}/libmain.so" "${APK_CONTENTS}"
           grep -Fqx "lib/${ANDROID_ABI}/libSDL3.so" "${APK_CONTENTS}"
           grep -Fqx "lib/${ANDROID_ABI}/libc++_shared.so" "${APK_CONTENTS}"
+
+          if [[ "${HAS_RML_MAT:-false}" == "true" ]]; then
+            grep -Fqx "assets/materials/rml_ui.filamat" "${APK_CONTENTS}"
+          fi
 
           echo "APK validation: PASSED"
           ls -lh "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
