@@ -117,7 +117,7 @@ jobs:
 
       - name: Restore Filament cache (${{ env.FILAMENT_TAG }})
         id: cache-filament
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.FILAMENT_CACHE }}
           key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
@@ -229,7 +229,7 @@ jobs:
 
       - name: Save Filament cache (${{ env.FILAMENT_TAG }})
         if: steps.cache-filament.outputs.cache-hit != 'true' && steps.build-filament.outcome == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ${{ env.FILAMENT_CACHE }}
           key: filament-${{ env.FILAMENT_TAG }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
@@ -240,7 +240,7 @@ jobs:
 
       - name: Restore Prebuilt UI Stack cache
         id: cache-ui
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.UI_PREBUILT }}
           key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
@@ -367,7 +367,7 @@ jobs:
 
       - name: Save Prebuilt UI Stack cache
         if: steps.cache-ui.outputs.cache-hit != 'true' && steps.build-ui.outcome == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ${{ env.UI_PREBUILT }}
           key: ui-rmlui-${{ env.RMLUI_VERSION }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v2
@@ -377,7 +377,7 @@ jobs:
       # ============================================================
 
       - name: Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/caches
