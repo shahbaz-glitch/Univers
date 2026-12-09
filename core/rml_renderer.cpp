@@ -53,8 +53,8 @@ static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type
 constexpr const char* kRmlMaterialAssetPath = "materials/rml_ui.filamat";
 constexpr uint32_t kMaxTextureDim = 8192;
 constexpr size_t kMaxBlendOrder = 32767;
-constexpr size_t kDestroyDelayFrames = 3;
-constexpr size_t kLowMemoryPoolFloor = 32;
+constexpr size_t kFrameRingSize = 3;
+constexpr size_t kLowMemoryPoolFloor = 16;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -188,10 +188,18 @@ public:
         m_ui_camera = !m_ui_camera_entity.isNull()
             ? m_engine->createCamera(m_ui_camera_entity)
             : nullptr;
-        m_ui_renderable = utils::EntityManager::get().create();
+
+        bool entities_ok = true;
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            m_ui_renderables[s] = utils::EntityManager::get().create();
+            m_renderable_built[s] = false;
+            if (m_ui_renderables[s].isNull()) {
+                entities_ok = false;
+            }
+        }
 
         if (m_ui_scene == nullptr || m_ui_view == nullptr ||
-            m_ui_camera == nullptr || m_ui_renderable.isNull()) {
+            m_ui_camera == nullptr || !entities_ok) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: failed to allocate Filament UI scene/view/camera.");
             Shutdown();
@@ -216,7 +224,11 @@ public:
             return;
         }
 
-        ClearRenderable();
+        DetachActiveRenderableFromScene();
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            DestroyRenderableSlot(s);
+        }
+
         FlushAllDeferredDestroys();
 
         for (CompiledGeometry* geom : m_live_geometries) {
@@ -237,12 +249,17 @@ public:
         m_live_textures.clear();
         m_gpu_textures.clear();
 
-        for (filament::MaterialInstance* mi : m_mi_pool) {
-            if (mi != nullptr) {
-                m_engine->destroy(mi);
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
+                if (mi != nullptr) m_engine->destroy(mi);
             }
+            m_solid_mi_pools[s].clear();
+
+            for (filament::MaterialInstance* mi : m_textured_mi_pools[s]) {
+                if (mi != nullptr) m_engine->destroy(mi);
+            }
+            m_textured_mi_pools[s].clear();
         }
-        m_mi_pool.clear();
 
         if (m_white_texture != nullptr) {
             m_engine->destroy(m_white_texture);
@@ -254,9 +271,11 @@ public:
             m_material = nullptr;
         }
 
-        if (!m_ui_renderable.isNull()) {
-            utils::EntityManager::get().destroy(m_ui_renderable);
-            m_ui_renderable = {};
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            if (!m_ui_renderables[s].isNull()) {
+                utils::EntityManager::get().destroy(m_ui_renderables[s]);
+                m_ui_renderables[s] = {};
+            }
         }
 
         if (m_ui_view != nullptr) {
@@ -287,18 +306,28 @@ public:
             return;
         }
 
-        ClearRenderable();
+        DetachActiveRenderableFromScene();
         m_engine->flushAndWait();
+
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            DestroyRenderableSlot(s);
+        }
         FlushAllDeferredDestroys();
 
-        while (m_mi_pool.size() > kLowMemoryPoolFloor) {
-            filament::MaterialInstance* mi = m_mi_pool.back();
-            m_mi_pool.pop_back();
-            if (mi != nullptr) {
-                m_engine->destroy(mi);
-            }
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            auto trim_pool = [this](std::vector<filament::MaterialInstance*>& pool) {
+                while (pool.size() > kLowMemoryPoolFloor) {
+                    filament::MaterialInstance* mi = pool.back();
+                    pool.pop_back();
+                    if (mi != nullptr) {
+                        m_engine->destroy(mi);
+                    }
+                }
+                pool.shrink_to_fit();
+            };
+            trim_pool(m_solid_mi_pools[s]);
+            trim_pool(m_textured_mi_pools[s]);
         }
-        m_mi_pool.shrink_to_fit();
 
         m_draw_commands.clear();
         m_draw_commands.shrink_to_fit();
@@ -323,9 +352,12 @@ public:
     }
 
     void BeginFrame() {
-        ClearRenderable();
-        // Advance 3-frame ring and only destroy resources released 3 frames ago.
-        m_frame_slot = (m_frame_slot + 1) % kDestroyDelayFrames;
+        // Remove previous frame's entity from scene without destroying its GPU state yet.
+        DetachActiveRenderableFromScene();
+
+        // Advance ring to the 3-frame-old slot and safely recycle only that slot.
+        m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
+        DestroyRenderableSlot(m_frame_slot);
         FlushDeferredSlot(m_frame_slot);
 
         m_draw_commands.clear();
@@ -340,7 +372,18 @@ public:
         }
 
         const size_t draw_count = m_draw_commands.size();
-        if (!EnsureMaterialInstancePool(draw_count)) {
+        size_t solid_needed = 0;
+        size_t textured_needed = 0;
+        for (const DrawCommand& cmd : m_draw_commands) {
+            if (cmd.texture != nullptr) {
+                ++textured_needed;
+            } else {
+                ++solid_needed;
+            }
+        }
+
+        if (!EnsureSolidPool(m_frame_slot, solid_needed) ||
+            !EnsureTexturedPool(m_frame_slot, textured_needed)) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: MaterialInstance pool allocation failed.");
             return;
@@ -353,12 +396,22 @@ public:
                .castShadows(false)
                .priority(4);
 
+        size_t solid_idx = 0;
+        size_t textured_idx = 0;
+
         for (size_t i = 0; i < draw_count; ++i) {
             const DrawCommand& cmd = m_draw_commands[i];
-            filament::MaterialInstance* mi = m_mi_pool[i];
+            filament::MaterialInstance* mi = nullptr;
 
-            filament::Texture* tex = cmd.texture != nullptr ? cmd.texture : m_white_texture;
-            mi->setParameter("albedo", tex, m_sampler);
+            if (cmd.texture != nullptr) {
+                // Dedicated textured pool: NEVER binds m_white_texture.
+                mi = m_textured_mi_pools[m_frame_slot][textured_idx++];
+                mi->setParameter("albedo", cmd.texture, m_sampler);
+            } else {
+                // Dedicated solid pool: permanently bound to m_white_texture at creation.
+                mi = m_solid_mi_pools[m_frame_slot][solid_idx++];
+            }
+
             mi->setParameter("transform", cmd.transform);
             mi->setParameter(
                 "translation",
@@ -390,10 +443,11 @@ public:
             builder.globalBlendOrderEnabled(i, true);
         }
 
-        if (builder.build(*m_engine, m_ui_renderable) ==
+        if (builder.build(*m_engine, m_ui_renderables[m_frame_slot]) ==
             filament::RenderableManager::Builder::Result::Success) {
-            m_ui_scene->addEntity(m_ui_renderable);
-            m_renderable_attached = true;
+            m_renderable_built[m_frame_slot] = true;
+            m_ui_scene->addEntity(m_ui_renderables[m_frame_slot]);
+            m_in_scene_slot = static_cast<int>(m_frame_slot);
         } else {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: RenderableManager::Builder::build failed.");
@@ -401,7 +455,7 @@ public:
     }
 
     void Render(filament::Renderer* renderer) {
-        if (renderer != nullptr && m_ui_view != nullptr && m_renderable_attached) {
+        if (renderer != nullptr && m_ui_view != nullptr && m_in_scene_slot >= 0) {
             renderer->render(m_ui_view);
         }
     }
@@ -537,7 +591,6 @@ public:
         }
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
         if (m_live_geometries.erase(geom) > 0) {
-            // Keep in m_gpu_geometries until 3 frames later so in-flight draws stay valid.
             m_pending_geometries[m_frame_slot].push_back(geom);
         }
     }
@@ -633,7 +686,6 @@ public:
         }
         auto* tex = reinterpret_cast<filament::Texture*>(texture);
         if (m_live_textures.erase(tex) > 0) {
-            // Keep in m_gpu_textures until 3 frames later so font atlas rebuilds stay safe.
             m_pending_textures[m_frame_slot].push_back(tex);
         }
     }
@@ -691,15 +743,21 @@ private:
         return tex;
     }
 
-    void ClearRenderable() {
-        if (m_engine == nullptr || !m_renderable_attached) {
+    void DetachActiveRenderableFromScene() {
+        if (m_in_scene_slot >= 0) {
+            if (m_ui_scene != nullptr) {
+                m_ui_scene->remove(m_ui_renderables[static_cast<size_t>(m_in_scene_slot)]);
+            }
+            m_in_scene_slot = -1;
+        }
+    }
+
+    void DestroyRenderableSlot(size_t slot) {
+        if (m_engine == nullptr || !m_renderable_built[slot]) {
             return;
         }
-        if (m_ui_scene != nullptr) {
-            m_ui_scene->remove(m_ui_renderable);
-        }
-        m_engine->getRenderableManager().destroy(m_ui_renderable);
-        m_renderable_attached = false;
+        m_engine->getRenderableManager().destroy(m_ui_renderables[slot]);
+        m_renderable_built[slot] = false;
     }
 
     void FlushDeferredSlot(size_t slot) {
@@ -727,22 +785,40 @@ private:
     }
 
     void FlushAllDeferredDestroys() {
-        for (size_t s = 0; s < kDestroyDelayFrames; ++s) {
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
             FlushDeferredSlot(s);
         }
     }
 
-    bool EnsureMaterialInstancePool(size_t count) {
-        if (m_mi_pool.size() >= count) {
+    bool EnsureSolidPool(size_t slot, size_t count) {
+        auto& pool = m_solid_mi_pools[slot];
+        if (pool.size() >= count) {
             return true;
         }
-        m_mi_pool.reserve(count);
-        while (m_mi_pool.size() < count) {
+        pool.reserve(count);
+        while (pool.size() < count) {
             filament::MaterialInstance* mi = m_material->createInstance();
             if (mi == nullptr) {
                 return false;
             }
-            m_mi_pool.push_back(mi);
+            mi->setParameter("albedo", m_white_texture, m_sampler);
+            pool.push_back(mi);
+        }
+        return true;
+    }
+
+    bool EnsureTexturedPool(size_t slot, size_t count) {
+        auto& pool = m_textured_mi_pools[slot];
+        if (pool.size() >= count) {
+            return true;
+        }
+        pool.reserve(count);
+        while (pool.size() < count) {
+            filament::MaterialInstance* mi = m_material->createInstance();
+            if (mi == nullptr) {
+                return false;
+            }
+            pool.push_back(mi);
         }
         return true;
     }
@@ -759,10 +835,14 @@ private:
     filament::View* m_ui_view = nullptr;
     filament::Camera* m_ui_camera = nullptr;
     utils::Entity m_ui_camera_entity{};
-    utils::Entity m_ui_renderable{};
-    bool m_renderable_attached = false;
 
-    std::vector<filament::MaterialInstance*> m_mi_pool;
+    std::array<utils::Entity, kFrameRingSize> m_ui_renderables{};
+    std::array<bool, kFrameRingSize> m_renderable_built{};
+    int m_in_scene_slot = -1;
+
+    std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_solid_mi_pools;
+    std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_textured_mi_pools;
+
     std::vector<DrawCommand> m_draw_commands;
     std::unordered_set<CompiledGeometry*> m_live_geometries;
     std::unordered_set<CompiledGeometry*> m_gpu_geometries;
@@ -770,8 +850,8 @@ private:
     std::unordered_set<filament::Texture*> m_gpu_textures;
 
     size_t m_frame_slot = 0;
-    std::array<std::vector<CompiledGeometry*>, kDestroyDelayFrames> m_pending_geometries;
-    std::array<std::vector<filament::Texture*>, kDestroyDelayFrames> m_pending_textures;
+    std::array<std::vector<CompiledGeometry*>, kFrameRingSize> m_pending_geometries;
+    std::array<std::vector<filament::Texture*>, kFrameRingSize> m_pending_textures;
 
     bool m_scissor_enabled = false;
     Rml::Rectanglei m_scissor_region{};
@@ -822,7 +902,7 @@ public:
             return;
         }
 
-        // Advance ring FIRST so buffers released inside ctx->Update() stay alive 3 full frames.
+        // Advance 3-frame ring FIRST so buffers released inside ctx->Update() stay alive 3 full frames.
         m_renderer->BeginFrame();
         ctx->Update();
         ctx->Render();
