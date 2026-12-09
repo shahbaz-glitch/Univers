@@ -32,6 +32,7 @@
 #include "stb_image.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +53,7 @@ static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type
 constexpr const char* kRmlMaterialAssetPath = "materials/rml_ui.filamat";
 constexpr uint32_t kMaxTextureDim = 8192;
 constexpr size_t kMaxBlendOrder = 32767;
+constexpr size_t kDestroyDelayFrames = 3;
 constexpr size_t kLowMemoryPoolFloor = 32;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
@@ -172,8 +174,6 @@ public:
             return false;
         }
 
-        // 1x1 white premultiplied texture allows untextured geometry to share
-        // the same zero-branch fragment shader cleanly.
         m_white_texture = CreateTextureFromRGBA(kWhitePixel, 1, 1);
         if (m_white_texture == nullptr) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -217,7 +217,7 @@ public:
         }
 
         ClearRenderable();
-        FlushDeferredDestroys();
+        FlushAllDeferredDestroys();
 
         for (CompiledGeometry* geom : m_live_geometries) {
             if (geom != nullptr) {
@@ -227,6 +227,7 @@ public:
             }
         }
         m_live_geometries.clear();
+        m_gpu_geometries.clear();
 
         for (filament::Texture* tex : m_live_textures) {
             if (tex != nullptr) {
@@ -234,6 +235,7 @@ public:
             }
         }
         m_live_textures.clear();
+        m_gpu_textures.clear();
 
         for (filament::MaterialInstance* mi : m_mi_pool) {
             if (mi != nullptr) {
@@ -286,7 +288,8 @@ public:
         }
 
         ClearRenderable();
-        FlushDeferredDestroys();
+        m_engine->flushAndWait();
+        FlushAllDeferredDestroys();
 
         while (m_mi_pool.size() > kLowMemoryPoolFloor) {
             filament::MaterialInstance* mi = m_mi_pool.back();
@@ -321,7 +324,10 @@ public:
 
     void BeginFrame() {
         ClearRenderable();
-        FlushDeferredDestroys();
+        // Advance 3-frame ring and only destroy resources released 3 frames ago.
+        m_frame_slot = (m_frame_slot + 1) % kDestroyDelayFrames;
+        FlushDeferredSlot(m_frame_slot);
+
         m_draw_commands.clear();
         m_scissor_enabled = false;
         m_scissor_region = {};
@@ -478,6 +484,7 @@ public:
         }
 
         m_live_geometries.insert(geom);
+        m_gpu_geometries.insert(geom);
         return reinterpret_cast<Rml::CompiledGeometryHandle>(geom);
     }
 
@@ -490,14 +497,14 @@ public:
         }
 
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
-        if (m_live_geometries.find(geom) == m_live_geometries.end()) {
+        if (m_gpu_geometries.find(geom) == m_gpu_geometries.end()) {
             return;
         }
 
         filament::Texture* tex = nullptr;
         if (texture != 0) {
             auto* candidate = reinterpret_cast<filament::Texture*>(texture);
-            if (m_live_textures.find(candidate) == m_live_textures.end()) {
+            if (m_gpu_textures.find(candidate) == m_gpu_textures.end()) {
                 return;
             }
             tex = candidate;
@@ -530,7 +537,8 @@ public:
         }
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
         if (m_live_geometries.erase(geom) > 0) {
-            m_pending_geometries.push_back(geom);
+            // Keep in m_gpu_geometries until 3 frames later so in-flight draws stay valid.
+            m_pending_geometries[m_frame_slot].push_back(geom);
         }
     }
 
@@ -564,7 +572,6 @@ public:
             return 0;
         }
 
-        // Premultiply RGB by Alpha to match RmlUi 6.3 and Filament transparent blend
         const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
         for (size_t i = 0; i < pixel_count; ++i) {
             uint8_t* p = pixels + i * 4;
@@ -585,6 +592,7 @@ public:
             return 0;
         }
         m_live_textures.insert(tex);
+        m_gpu_textures.insert(tex);
         return reinterpret_cast<Rml::TextureHandle>(tex);
     }
 
@@ -615,6 +623,7 @@ public:
         }
 
         m_live_textures.insert(tex);
+        m_gpu_textures.insert(tex);
         return reinterpret_cast<Rml::TextureHandle>(tex);
     }
 
@@ -624,7 +633,8 @@ public:
         }
         auto* tex = reinterpret_cast<filament::Texture*>(texture);
         if (m_live_textures.erase(tex) > 0) {
-            m_pending_textures.push_back(tex);
+            // Keep in m_gpu_textures until 3 frames later so font atlas rebuilds stay safe.
+            m_pending_textures[m_frame_slot].push_back(tex);
         }
     }
 
@@ -692,25 +702,34 @@ private:
         m_renderable_attached = false;
     }
 
-    void FlushDeferredDestroys() {
+    void FlushDeferredSlot(size_t slot) {
         if (m_engine == nullptr) {
             return;
         }
-        for (CompiledGeometry* geom : m_pending_geometries) {
+
+        for (CompiledGeometry* geom : m_pending_geometries[slot]) {
             if (geom != nullptr) {
+                m_gpu_geometries.erase(geom);
                 if (geom->vb != nullptr) m_engine->destroy(geom->vb);
                 if (geom->ib != nullptr) m_engine->destroy(geom->ib);
                 delete geom;
             }
         }
-        m_pending_geometries.clear();
+        m_pending_geometries[slot].clear();
 
-        for (filament::Texture* tex : m_pending_textures) {
+        for (filament::Texture* tex : m_pending_textures[slot]) {
             if (tex != nullptr) {
+                m_gpu_textures.erase(tex);
                 m_engine->destroy(tex);
             }
         }
-        m_pending_textures.clear();
+        m_pending_textures[slot].clear();
+    }
+
+    void FlushAllDeferredDestroys() {
+        for (size_t s = 0; s < kDestroyDelayFrames; ++s) {
+            FlushDeferredSlot(s);
+        }
     }
 
     bool EnsureMaterialInstancePool(size_t count) {
@@ -746,9 +765,13 @@ private:
     std::vector<filament::MaterialInstance*> m_mi_pool;
     std::vector<DrawCommand> m_draw_commands;
     std::unordered_set<CompiledGeometry*> m_live_geometries;
+    std::unordered_set<CompiledGeometry*> m_gpu_geometries;
     std::unordered_set<filament::Texture*> m_live_textures;
-    std::vector<CompiledGeometry*> m_pending_geometries;
-    std::vector<filament::Texture*> m_pending_textures;
+    std::unordered_set<filament::Texture*> m_gpu_textures;
+
+    size_t m_frame_slot = 0;
+    std::array<std::vector<CompiledGeometry*>, kDestroyDelayFrames> m_pending_geometries;
+    std::array<std::vector<filament::Texture*>, kDestroyDelayFrames> m_pending_textures;
 
     bool m_scissor_enabled = false;
     Rml::Rectanglei m_scissor_region{};
@@ -757,7 +780,6 @@ private:
 
 // -----------------------------------------------------------------------------
 // Independent Module Registration (InitPriority = -10, RenderLayer = 1000)
-// Initializes BEFORE RmlUi host (0), renders ON TOP of 3D (100), shuts down AFTER RmlUi.
 // -----------------------------------------------------------------------------
 
 class RmlRendererModule final : public api::Module {
@@ -800,10 +822,9 @@ public:
             return;
         }
 
-        // Update RmlUi AFTER all modules' onUpdate() (keyboard, scroll, HUD)
-        // so layout & animation changes render on the exact same frame (zero lag).
-        ctx->Update();
+        // Advance ring FIRST so buffers released inside ctx->Update() stay alive 3 full frames.
         m_renderer->BeginFrame();
+        ctx->Update();
         ctx->Render();
         m_renderer->EndFrame();
         m_renderer->Render(renderer);
