@@ -7,7 +7,6 @@
 #include <jni.h>
 
 #include <RmlUi/Core/Context.h>
-#include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
 #include <RmlUi/Core/Event.h>
@@ -25,13 +24,13 @@
 // -----------------------------------------------------------------------------
 
 struct KeyboardService {
-    float topInset = 0.0f;       // Status bar + display cutout inset (RmlUi px)
-    float imeBottom = 0.0f;      // Smoothed live keyboard height (RmlUi px)
-    float imeTarget = 0.0f;      // Raw target keyboard height (RmlUi px)
-    bool visible = false;        // True when soft keyboard / IME is active
-    bool pauseInsetsPoll = false;// Set true by scroll modules to skip JNI during fling
-    void (*show)() = nullptr;    // Reopen keyboard for currently focused text control
-    void (*dismiss)() = nullptr; // Blur text control & hide soft keyboard cleanly
+    float topInset = 0.0f;        // Status bar + display cutout inset (RmlUi px)
+    float imeBottom = 0.0f;       // Smoothed live keyboard height (RmlUi px)
+    float imeTarget = 0.0f;       // Raw target keyboard height (RmlUi px)
+    bool visible = false;         // True when soft keyboard / IME is active
+    bool pauseInsetsPoll = false; // Set true by scroll modules to skip JNI during fling
+    void (*show)() = nullptr;     // Reopen keyboard for currently focused text control
+    void (*dismiss)() = nullptr;  // Blur text control & hide soft keyboard cleanly
 };
 
 namespace {
@@ -327,9 +326,7 @@ public:
         g_active_keyboard = this;
         m_paused = false;
         m_focus_dirty = false;
-        m_composing = false;
-        m_has_input_area = false;
-        m_last_input_area = {};
+        m_input_area_set = false;
         m_last_focused = nullptr;
         m_last_start_ms = 0;
         m_last_insets_poll_ms = 0;
@@ -339,7 +336,6 @@ public:
         m_service.show = &ServiceShow;
         m_service.dismiss = &ServiceDismiss;
 
-        Rml::SetTextInputHandler(&m_ime);
         CreateImeProperties();
         AttachFocusListeners();
         PollInsetsNow();
@@ -360,19 +356,15 @@ public:
                 return false;
 
             case SDL_EVENT_TEXT_EDITING:
-                if (GetFocusedTextControl() != nullptr) {
-                    m_ime.HandleEdit(event.edit);
-                    m_composing = (event.edit.text != nullptr && event.edit.text[0] != '\0');
-                    return true;
-                }
-                return false;
+                // Patched SDLInputConnection already converts composing text
+                // directly into SDL_EVENT_TEXT_INPUT + KEYCODE_DEL.
+                return GetFocusedTextControl() != nullptr;
 
             case SDL_EVENT_TEXT_INPUT: {
                 if (GetFocusedTextControl() == nullptr) {
                     return false;
                 }
                 FlushPendingBackspaces(ctx, win);
-                ClearImeComposition(win);
                 SDL_Event mutable_ev = event;
                 RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                 return true;
@@ -390,7 +382,6 @@ public:
                 if (event.key.key == SDLK_BACKSPACE) {
                     Rml::ElementFormControl* control = GetFocusedTextControl();
                     if (control != nullptr) {
-                        ClearImeComposition(win);
                         if (control->GetValue().empty()) {
                             m_pending_backspaces = 0;
                             return true;
@@ -412,7 +403,6 @@ public:
 
                 if (GetFocusedTextControl() != nullptr) {
                     FlushPendingBackspaces(ctx, win);
-                    ClearImeComposition(win);
                     SDL_Event mutable_ev = event;
                     RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                     return true;
@@ -455,7 +445,7 @@ public:
 
     void onResize(int /*w*/, int /*h*/, float /*dpi*/) override {
         m_last_insets_poll_ms = 0;
-        m_has_input_area = false;
+        m_input_area_set = false;
     }
 
     void onPause(bool paused) override {
@@ -477,10 +467,6 @@ public:
         DetachFocusListeners();
         DismissInternal();
 
-        if (Rml::GetTextInputHandler() == &m_ime) {
-            Rml::SetTextInputHandler(nullptr);
-        }
-
         if (m_ime_props != 0) {
             SDL_DestroyProperties(m_ime_props);
             m_ime_props = 0;
@@ -499,7 +485,7 @@ public:
             m_focus_dirty = false;
             m_last_focused = control;
             if (SDL_Window* win = api::window()) {
-                ActivateTextInput(win, control, false);
+                ActivateTextInput(win, false);
             }
         } else {
             m_focus_dirty = true;
@@ -548,20 +534,6 @@ private:
         if (g_active_keyboard != nullptr) {
             g_active_keyboard->DismissInternal();
         }
-    }
-
-    void ClearImeComposition(SDL_Window* win) {
-        if (!m_composing) {
-            return;
-        }
-        m_composing = false;
-        SDL_TextEditingEvent empty_edit{};
-        empty_edit.type = SDL_EVENT_TEXT_EDITING;
-        empty_edit.windowID = win != nullptr ? SDL_GetWindowID(win) : 0;
-        empty_edit.text = "";
-        empty_edit.start = 0;
-        empty_edit.length = 0;
-        m_ime.HandleEdit(empty_edit);
     }
 
     void CreateImeProperties() {
@@ -622,52 +594,31 @@ private:
         return SDL_TextInputActive(win) || SDL_ScreenKeyboardShown(win);
     }
 
-    void UpdateTextInputArea(SDL_Window* win, Rml::Element* control) {
-        if (win == nullptr || control == nullptr) {
+    void ParkTextInputArea(SDL_Window* win) {
+        if (win == nullptr || m_input_area_set) {
             return;
         }
-
-        // Keep width strictly 1px so Android's native DummyEdit never paints
-        // a visible highlight/box over the RmlUi textarea.
-        const Rml::Vector2f pos = control->GetAbsoluteOffset(Rml::BoxArea::Content);
-        const float line_h = std::max(control->GetLineHeight(), 1.0f);
-
-        const SDL_Rect area{
-            static_cast<int>(std::max(pos.x, 0.0f)),
-            static_cast<int>(std::max(pos.y, 0.0f)),
-            1,
-            static_cast<int>(std::ceil(line_h))
-        };
-
-        const bool changed =
-            !m_has_input_area ||
-            area.x != m_last_input_area.x ||
-            area.y != m_last_input_area.y ||
-            area.h != m_last_input_area.h;
-
-        if (changed) {
-            if (SDL_SetTextInputArea(win, &area, 0)) {
-                m_last_input_area = area;
-                m_has_input_area = true;
-            } else {
-                SDL_ClearError();
-            }
+        // Keep Android's native DummyEdit at 1x1 at (0,0) so it never overlaps
+        // or paints a white focus box over the RmlUi cursor/textarea.
+        const SDL_Rect area{0, 0, 1, 1};
+        if (SDL_SetTextInputArea(win, &area, 0)) {
+            m_input_area_set = true;
+        } else {
+            SDL_ClearError();
         }
     }
 
-    void ActivateTextInput(SDL_Window* win, Rml::Element* control, bool force_reopen) {
-        if (win == nullptr || control == nullptr) {
+    void ActivateTextInput(SDL_Window* win, bool force_reopen) {
+        if (win == nullptr) {
             return;
         }
 
-        UpdateTextInputArea(win, control);
+        ParkTextInputArea(win);
 
         const Uint64 now = SDL_GetTicks();
         const bool active = SDL_TextInputActive(win);
         const bool shown = SDL_ScreenKeyboardShown(win);
 
-        // If user manually closed the soft keyboard while input stayed focused,
-        // stop+start cleanly after cooldown without double-starting on initial focus.
         if (active && !shown && force_reopen &&
             (now >= m_last_start_ms && (now - m_last_start_ms) >= kReopenCooldownMs)) {
             SDL_StopTextInput(win);
@@ -690,8 +641,7 @@ private:
 
     void DeactivateTextInput(SDL_Window* win) {
         ResetPendingBackspaces();
-        ClearImeComposition(win);
-        m_has_input_area = false;
+        m_input_area_set = false;
         m_last_focused = nullptr;
 
         if (win != nullptr) {
@@ -710,7 +660,7 @@ private:
         if (win != nullptr && control != nullptr) {
             m_last_focused = control;
             m_focus_dirty = false;
-            ActivateTextInput(win, control, true);
+            ActivateTextInput(win, true);
         }
     }
 
@@ -728,7 +678,7 @@ private:
             m_last_focused = current;
             m_focus_dirty = false;
             if (current != nullptr) {
-                ActivateTextInput(win, current, false);
+                ActivateTextInput(win, false);
             } else {
                 DeactivateTextInput(win);
             }
@@ -851,17 +801,14 @@ private:
 
     KeyboardService m_service{};
     AndroidInsetsJNI m_jni{};
-    TextInputMethodEditor_SDL m_ime{};
     FocusEventListener m_focus_listener{*this};
 
     SDL_PropertiesID m_ime_props = 0;
-    SDL_Rect m_last_input_area{};
-    bool m_has_input_area = false;
+    bool m_input_area_set = false;
 
     Rml::Element* m_attached_root = nullptr;
     Rml::Element* m_last_focused = nullptr;
     bool m_focus_dirty = false;
-    bool m_composing = false;
     bool m_paused = false;
 
     int m_pending_backspaces = 0;
