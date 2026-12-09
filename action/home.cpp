@@ -21,15 +21,20 @@
 #include <vector>
 
 // -----------------------------------------------------------------------------
-// Cross-module bridge exported for panel.cpp & selection.cpp
+// Service Contracts (Zero Header / Linker Coupling Across Modules)
 // -----------------------------------------------------------------------------
 
-using UltronChatHistorySyncCallback = void (*)(const char* const* messages, size_t count);
-using UltronChatNewSessionCallback = void (*)();
+using ChatHistorySyncFn = void (*)(const char* const* messages, size_t count);
+using ChatNewSessionFn  = void (*)();
 
-// -----------------------------------------------------------------------------
-// KeyboardService Contract (matches core/keyboard.cpp)
-// -----------------------------------------------------------------------------
+struct ChatService {
+    void (*setHistoryCallbacks)(ChatHistorySyncFn onChanged, ChatNewSessionFn onNewChat) = nullptr;
+    void (*loadMessages)(const char* const* messages, size_t count) = nullptr;
+    void (*cancelTouch)() = nullptr;
+    bool (*isScrolling)() = nullptr;
+    void (*syncInputLayout)() = nullptr;
+    void (*appendAiMessage)(const char* text) = nullptr;
+};
 
 struct KeyboardService {
     float topInset = 0.0f;
@@ -43,6 +48,9 @@ struct KeyboardService {
 
 namespace
 {
+
+constexpr const char* kChatServiceName     = "chat";
+constexpr const char* kKeyboardServiceName = "keyboard";
 
 constexpr char kBarId[] = "input-bar";
 constexpr char kWingHitId[] = "wing-hit";
@@ -99,8 +107,8 @@ constexpr float kChainBoostFactor = 0.85f;
 constexpr Uint64 kChainWindowMs = 520;
 constexpr float kAutoScrollSnappiness = 18.0f;
 
-UltronChatHistorySyncCallback g_history_sync_callback = nullptr;
-UltronChatNewSessionCallback g_new_session_callback = nullptr;
+ChatHistorySyncFn g_history_sync_callback = nullptr;
+ChatNewSessionFn  g_new_session_callback  = nullptr;
 
 enum class TouchTarget
 {
@@ -240,7 +248,7 @@ InputState& State()
 
 KeyboardService* GetKeyboardService()
 {
-    return api::get<KeyboardService>("keyboard");
+    return api::get<KeyboardService>(kKeyboardServiceName);
 }
 
 bool HasOverlayVisible(const InputState& state)
@@ -432,19 +440,17 @@ void EnsureKeyboardShown(InputState& state)
     if (!state.input)
         return;
 
-    if (state.document)
+    Rml::Context* ctx = state.document ? state.document->GetContext() : api::rml();
+    const bool already_focused = (ctx != nullptr && ctx->GetFocusElement() == state.input);
+
+    if (!already_focused)
     {
-        if (Rml::Context* ctx = state.document->GetContext();
-            ctx != nullptr && ctx->GetFocusElement() != state.input)
-        {
-            state.input->Focus();
-        }
-    }
-    else
-    {
+        // Focus() triggers core/keyboard.cpp's focus listener cleanly once.
         state.input->Focus();
+        return;
     }
 
+    // Already focused, but user manually closed the soft keyboard -> reopen.
     if (KeyboardService* kb = GetKeyboardService();
         kb != nullptr && kb->show != nullptr && !kb->visible)
     {
@@ -1058,7 +1064,6 @@ void SyncViewportAndChatLayout(
     if (!top_changed && !bottom_changed && !height_changed)
         return;
 
-    // Measure scroll pinning BEFORE resizing #chat-area.
     const float prev_max_scroll = GetMaxChatScroll(state);
     const float prev_scroll_top = state.chat->GetScrollTop();
     const float bottom_pin_slop = 28.0f * dp_ratio;
@@ -2594,7 +2599,6 @@ float ComputeFlingVelocity(const InputState& state, Uint64 release_perf)
 
         const double seg_vel = -static_cast<double>(b.y - a.y) / seg_dt;
 
-        // Filter out Android touch-lift micro-deceleration on the final sample.
         if (i == n - 1 &&
             have_prev_seg &&
             seg_dt < 0.014 &&
@@ -2943,7 +2947,6 @@ bool HandleTouchScrollEvent(const SDL_Event& event)
         if (max_scroll <= kGeometryEpsilon)
             return true;
 
-        // Ultra-light capacitive jitter filter (zero perceptible lag, silky motion).
         state.smoothed_drag_y =
             state.have_smoothed_drag_y
             ? (state.smoothed_drag_y * 0.16f + y * 0.84f)
@@ -3229,6 +3232,114 @@ void HandleRmlEvent(Rml::Event& event)
 }
 
 /* ---------------------------------------------------------
+   CHAT SERVICE IMPLEMENTATION (Exposed via api::provide("chat", ...))
+--------------------------------------------------------- */
+
+void ServiceSetHistoryCallbacks(ChatHistorySyncFn onChanged, ChatNewSessionFn onNewChat)
+{
+    g_history_sync_callback = onChanged;
+    g_new_session_callback  = onNewChat;
+}
+
+void ServiceLoadMessages(const char* const* messages, size_t count)
+{
+    InputState& state = State();
+
+    if (!state.document || !state.chat)
+        return;
+
+    ResetOverscrollImmediate(state);
+    StopScrollAnimation(state);
+    ClearCarriedMomentum(state);
+    ResetLastBubbleTap(state);
+    CancelPendingLongPress(state);
+
+    if (state.edit_active)
+    {
+        state.edit_active = false;
+        state.edit_backup_texts.clear();
+    }
+
+    SyncKeyboardInsetsIntoState(state, false);
+    ConfigureChatArea(state);
+    SyncViewportAndChatLayout(state, false);
+    ClearAllChatBubbles(state);
+
+    if (messages != nullptr && count > 0)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (messages[i] != nullptr && messages[i][0] != '\0')
+            {
+                AppendChatBubble(state, Rml::String(messages[i]));
+            }
+        }
+
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+        RelayoutAllChatBubbles(state);
+        state.chat->SetScrollTop(GetMaxChatScroll(state));
+    }
+    else
+    {
+        state.chat->SetScrollTop(0.0f);
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+    }
+}
+
+void ServiceCancelTouch()
+{
+    InputState& state = State();
+    StopScrollAnimation(state);
+    ClearCarriedMomentum(state);
+    ResetOverscrollImmediate(state);
+    ResetLastBubbleTap(state);
+    ResetTouchScroll(state);
+}
+
+bool ServiceIsScrolling()
+{
+    const InputState& state = State();
+    return state.is_scrolling || state.overscroll_active;
+}
+
+void ServiceSyncInputLayout()
+{
+    InputState& state = State();
+
+    if (!state.document || !state.input || !state.bar || !state.scroll)
+        return;
+
+    state.last_value = "\x01";
+    state.last_line_count = 0;
+
+    state.document->UpdateDocument();
+    UpdateInput(state);
+    state.document->UpdateDocument();
+
+    if (state.first_line_shifted)
+    {
+        SyncScroll(state, false, false);
+    }
+}
+
+void ServiceAppendAiMessage(const char* text)
+{
+    InputState& state = State();
+
+    if (!state.document || !state.chat || text == nullptr || text[0] == '\0')
+        return;
+
+    ConfigureChatArea(state);
+    AppendAiResponseBlock(state, Rml::String(text));
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+    StartSmoothScrollToBottom(state);
+}
+
+/* ---------------------------------------------------------
    INDEPENDENT MODULE REGISTRATION (Init = 100, RenderLayer = 1002)
 --------------------------------------------------------- */
 
@@ -3240,6 +3351,17 @@ public:
     void onInit() override
     {
         State() = InputState{};
+        g_history_sync_callback = nullptr;
+        g_new_session_callback  = nullptr;
+
+        m_service.setHistoryCallbacks = &ServiceSetHistoryCallbacks;
+        m_service.loadMessages        = &ServiceLoadMessages;
+        m_service.cancelTouch         = &ServiceCancelTouch;
+        m_service.isScrolling         = &ServiceIsScrolling;
+        m_service.syncInputLayout     = &ServiceSyncInputLayout;
+        m_service.appendAiMessage     = &ServiceAppendAiMessage;
+
+        api::provide(kChatServiceName, &m_service);
         BindFromContext();
     }
 
@@ -3289,128 +3411,27 @@ public:
 
     void onShutdown() override
     {
+        // Remove service BEFORE tearing down state (api.h lifetime contract)
+        api::removeService(kChatServiceName);
+
         if (KeyboardService* kb = GetKeyboardService())
         {
             kb->pauseInsetsPoll = false;
         }
+
+        g_history_sync_callback = nullptr;
+        g_new_session_callback  = nullptr;
+
         InputState& state = State();
         DetachDocumentListeners(state);
         state = InputState{};
+        m_service = ChatService{};
     }
+
+private:
+    ChatService m_service{};
 };
 
 } // namespace
 
 REGISTER_MODULE_EX(ObsidianWingChatModule, 100, 1002)
-
-// -----------------------------------------------------------------------------
-// Exported bridge functions (called by panel.cpp & selection.cpp on UI thread)
-// -----------------------------------------------------------------------------
-
-extern "C" void UltronChat_SetHistoryCallbacks(
-    UltronChatHistorySyncCallback on_messages_changed,
-    UltronChatNewSessionCallback on_new_chat_requested)
-{
-    g_history_sync_callback = on_messages_changed;
-    g_new_session_callback = on_new_chat_requested;
-}
-
-extern "C" void UltronChat_LoadMessages(
-    const char* const* messages,
-    size_t count)
-{
-    InputState& state = State();
-
-    if (!state.document || !state.chat)
-        return;
-
-    ResetOverscrollImmediate(state);
-    StopScrollAnimation(state);
-    ClearCarriedMomentum(state);
-    ResetLastBubbleTap(state);
-    CancelPendingLongPress(state);
-
-    if (state.edit_active)
-    {
-        state.edit_active = false;
-        state.edit_backup_texts.clear();
-    }
-
-    SyncKeyboardInsetsIntoState(state, false);
-    ConfigureChatArea(state);
-    SyncViewportAndChatLayout(state, false);
-    ClearAllChatBubbles(state);
-
-    if (messages != nullptr && count > 0)
-    {
-        for (size_t i = 0; i < count; ++i)
-        {
-            if (messages[i] != nullptr && messages[i][0] != '\0')
-            {
-                AppendChatBubble(state, Rml::String(messages[i]));
-            }
-        }
-
-        state.document->UpdateDocument();
-        HideNativeScrollbars(state.chat);
-        RelayoutAllChatBubbles(state);
-        state.chat->SetScrollTop(GetMaxChatScroll(state));
-    }
-    else
-    {
-        state.chat->SetScrollTop(0.0f);
-        state.document->UpdateDocument();
-        HideNativeScrollbars(state.chat);
-    }
-}
-
-extern "C" void UltronChat_CancelTouch()
-{
-    InputState& state = State();
-    StopScrollAnimation(state);
-    ClearCarriedMomentum(state);
-    ResetOverscrollImmediate(state);
-    ResetLastBubbleTap(state);
-    ResetTouchScroll(state);
-}
-
-extern "C" bool UltronChat_IsScrolling()
-{
-    const InputState& state = State();
-    return state.is_scrolling || state.overscroll_active;
-}
-
-extern "C" void UltronChat_SyncInputLayout()
-{
-    InputState& state = State();
-
-    if (!state.document || !state.input || !state.bar || !state.scroll)
-        return;
-
-    state.last_value = "\x01";
-    state.last_line_count = 0;
-
-    state.document->UpdateDocument();
-    UpdateInput(state);
-    state.document->UpdateDocument();
-
-    if (state.first_line_shifted)
-    {
-        SyncScroll(state, false, false);
-    }
-}
-
-extern "C" void UltronChat_AppendAiMessage(const char* text)
-{
-    InputState& state = State();
-
-    if (!state.document || !state.chat || text == nullptr || text[0] == '\0')
-        return;
-
-    ConfigureChatArea(state);
-    AppendAiResponseBlock(state, Rml::String(text));
-
-    state.document->UpdateDocument();
-    HideNativeScrollbars(state.chat);
-    StartSmoothScrollToBottom(state);
-}
