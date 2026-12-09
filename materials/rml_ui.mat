@@ -1,4 +1,4 @@
-Material {
+material {
     name : rml_ui,
     parameters : [
         {
