@@ -1,6 +1,5 @@
 Material {
     name : rml_ui,
-    vertexDomain : device,
     parameters : [
         {
             type : sampler2d,
@@ -13,10 +12,6 @@ Material {
         {
             type : vec2,
             name : translation
-        },
-        {
-            type : vec4,
-            name : clipRect
         }
     ],
     requires : [
@@ -41,14 +36,6 @@ vertex {
 fragment {
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
-
-        // Scissor clipping in framebuffer pixels: clipRect = (minX, minY, maxX, maxY)
-        vec4 clip = materialParams.clipRect;
-        if (gl_FragCoord.x < clip.x || gl_FragCoord.x > clip.z ||
-            gl_FragCoord.y < clip.y || gl_FragCoord.y > clip.w) {
-            discard;
-        }
-
         vec4 tex = texture(materialParams_albedo, getUV0());
         material.baseColor = tex * getColor();
     }
