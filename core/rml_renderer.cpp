@@ -37,6 +37,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <unordered_set>
 #include <vector>
 
@@ -51,6 +52,7 @@ static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type
 constexpr const char* kRmlMaterialAssetPath = "materials/rml_ui.filamat";
 constexpr uint32_t kMaxTextureDim = 8192;
 constexpr size_t kMaxBlendOrder = 32767;
+constexpr size_t kLowMemoryPoolFloor = 32;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -278,6 +280,27 @@ public:
         m_engine = nullptr;
     }
 
+    void TrimMemory() {
+        if (m_engine == nullptr) {
+            return;
+        }
+
+        ClearRenderable();
+        FlushDeferredDestroys();
+
+        while (m_mi_pool.size() > kLowMemoryPoolFloor) {
+            filament::MaterialInstance* mi = m_mi_pool.back();
+            m_mi_pool.pop_back();
+            if (mi != nullptr) {
+                m_engine->destroy(mi);
+            }
+        }
+        m_mi_pool.shrink_to_fit();
+
+        m_draw_commands.clear();
+        m_draw_commands.shrink_to_fit();
+    }
+
     void Resize(int width, int height) {
         m_width = std::max(1, width);
         m_height = std::max(1, height);
@@ -396,6 +419,16 @@ public:
             return 0;
         }
 
+        const size_t vb_bytes = vertices.size() * sizeof(Rml::Vertex);
+        const size_t ib_bytes = indices.size() * sizeof(uint32_t);
+        auto* vb_copy = new (std::nothrow) uint8_t[vb_bytes];
+        auto* ib_copy = new (std::nothrow) uint8_t[ib_bytes];
+        if (vb_copy == nullptr || ib_copy == nullptr) {
+            delete[] vb_copy;
+            delete[] ib_copy;
+            return 0;
+        }
+
         const uint32_t vertex_count = static_cast<uint32_t>(vertices.size());
         const uint32_t index_count = static_cast<uint32_t>(indices.size());
 
@@ -420,26 +453,30 @@ public:
             .build(*m_engine);
 
         if (vb == nullptr || ib == nullptr) {
+            delete[] vb_copy;
+            delete[] ib_copy;
             if (vb != nullptr) m_engine->destroy(vb);
             if (ib != nullptr) m_engine->destroy(ib);
             return 0;
         }
 
-        const size_t vb_bytes = vertices.size() * sizeof(Rml::Vertex);
-        auto* vb_copy = new uint8_t[vb_bytes];
         std::memcpy(vb_copy, vertices.data(), vb_bytes);
         vb->setBufferAt(*m_engine, 0,
                         filament::VertexBuffer::BufferDescriptor(
                             vb_copy, vb_bytes, FreeAllocatedBuffer));
 
-        const size_t ib_bytes = indices.size() * sizeof(uint32_t);
-        auto* ib_copy = new uint8_t[ib_bytes];
         std::memcpy(ib_copy, indices.data(), ib_bytes);
         ib->setBuffer(*m_engine,
                       filament::IndexBuffer::BufferDescriptor(
                           ib_copy, ib_bytes, FreeAllocatedBuffer));
 
-        auto* geom = new CompiledGeometry{vb, ib, index_count};
+        auto* geom = new (std::nothrow) CompiledGeometry{vb, ib, index_count};
+        if (geom == nullptr) {
+            m_engine->destroy(vb);
+            m_engine->destroy(ib);
+            return 0;
+        }
+
         m_live_geometries.insert(geom);
         return reinterpret_cast<Rml::CompiledGeometryHandle>(geom);
     }
@@ -460,9 +497,10 @@ public:
         filament::Texture* tex = nullptr;
         if (texture != 0) {
             auto* candidate = reinterpret_cast<filament::Texture*>(texture);
-            if (m_live_textures.find(candidate) != m_live_textures.end()) {
-                tex = candidate;
+            if (m_live_textures.find(candidate) == m_live_textures.end()) {
+                return;
             }
+            tex = candidate;
         }
 
         // Skip zero-area or off-screen scissor draws immediately
@@ -611,6 +649,12 @@ private:
             return nullptr;
         }
 
+        const size_t byte_count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        auto* copy = new (std::nothrow) uint8_t[byte_count];
+        if (copy == nullptr) {
+            return nullptr;
+        }
+
         filament::Texture* tex = filament::Texture::Builder()
             .width(w)
             .height(h)
@@ -621,11 +665,10 @@ private:
             .build(*m_engine);
 
         if (tex == nullptr) {
+            delete[] copy;
             return nullptr;
         }
 
-        const size_t byte_count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-        auto* copy = new uint8_t[byte_count];
         std::memcpy(copy, rgba, byte_count);
 
         filament::Texture::PixelBufferDescriptor pbd(
@@ -757,10 +800,19 @@ public:
             return;
         }
 
+        // Update RmlUi AFTER all modules' onUpdate() (keyboard, scroll, HUD)
+        // so layout & animation changes render on the exact same frame (zero lag).
+        ctx->Update();
         m_renderer->BeginFrame();
         ctx->Render();
         m_renderer->EndFrame();
         m_renderer->Render(renderer);
+    }
+
+    void onLowMemory() override {
+        if (m_renderer != nullptr) {
+            m_renderer->TrimMemory();
+        }
     }
 
     void onShutdown() override {
