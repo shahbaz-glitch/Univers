@@ -10,7 +10,7 @@ material {
             name : transform
         },
         {
-            type : vec2,
+            type : float2,
             name : translation
         }
     ],
