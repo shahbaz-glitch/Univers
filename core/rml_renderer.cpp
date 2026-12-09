@@ -757,6 +757,7 @@ public:
             return;
         }
 
+        ctx->Update();
         m_renderer->BeginFrame();
         ctx->Render();
         m_renderer->EndFrame();
