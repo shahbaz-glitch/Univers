@@ -1,3 +1,7 @@
+#if !defined(__ANDROID__)
+#error "core/auto.cpp targets Android only."
+#endif
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_filesystem.h>
 
@@ -292,6 +296,8 @@ struct ActiveTouch {
 
 // -----------------------------------------------------------------------------
 // Independent RmlUi Host Module (InitPriority = 0, RenderLayer = 999)
+// Note: Rml::Context::Update() runs in core/rml_renderer.cpp right before
+// rendering so keyboard, scroll, and app module updates apply on the same frame.
 // -----------------------------------------------------------------------------
 
 class RmlUiAutoModule final : public api::Module {
@@ -376,44 +382,8 @@ public:
             case SDL_EVENT_FINGER_CANCELED:
                 return HandleTouch(event);
 
-            case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-                SDL_Window* win = api::window();
-                const float scale = PixelScale(win);
-                const bool hit = IsInteractiveElement(
-                    m_context->GetElementAtPoint(
-                        Rml::Vector2f(event.button.x * scale, event.button.y * scale)));
-                m_mouse_captured = hit;
-
-                SDL_Event mutable_ev = event;
-                RmlSDL::InputEventHandler(m_context, win, mutable_ev);
-                return hit;
-            }
-
-            case SDL_EVENT_MOUSE_MOTION: {
-                SDL_Event mutable_ev = event;
-                RmlSDL::InputEventHandler(m_context, api::window(), mutable_ev);
-                return m_mouse_captured;
-            }
-
-            case SDL_EVENT_MOUSE_BUTTON_UP: {
-                const bool was_captured = m_mouse_captured;
-                SDL_Event mutable_ev = event;
-                RmlSDL::InputEventHandler(m_context, api::window(), mutable_ev);
-                if (SDL_GetMouseState(nullptr, nullptr) == 0) {
-                    m_mouse_captured = false;
-                }
-                return was_captured;
-            }
-
-            case SDL_EVENT_MOUSE_WHEEL: {
-                SDL_Event mutable_ev = event;
-                RmlSDL::InputEventHandler(m_context, api::window(), mutable_ev);
-                return m_mouse_captured || IsInteractiveElement(m_context->GetHoverElement());
-            }
-
             case SDL_EVENT_WINDOW_FOCUS_LOST:
             case SDL_EVENT_WINDOW_HIDDEN:
-                m_mouse_captured = false;
                 CancelAllTouches();
                 m_context->ProcessMouseLeave();
                 return false;
@@ -426,12 +396,6 @@ public:
 
             default:
                 return false;
-        }
-    }
-
-    void onUpdate(float /*dt*/) override {
-        if (m_context != nullptr) {
-            m_context->Update();
         }
     }
 
@@ -449,7 +413,6 @@ public:
 
     void onPause(bool paused) override {
         if (paused && m_context != nullptr) {
-            m_mouse_captured = false;
             CancelAllTouches();
             if (Rml::Element* focused = m_context->GetFocusElement()) {
                 focused->Blur();
@@ -459,7 +422,6 @@ public:
     }
 
     void onShutdown() override {
-        m_mouse_captured = false;
         CancelAllTouches();
 
         if (m_context != nullptr) {
@@ -489,14 +451,6 @@ public:
     }
 
 private:
-    static float PixelScale(SDL_Window* win) {
-        if (win == nullptr) {
-            return 1.0f;
-        }
-        const float density = SDL_GetWindowPixelDensity(win);
-        return density > 0.0f ? density : 1.0f;
-    }
-
     bool IsInteractiveElement(const Rml::Element* el) const {
         if (m_context == nullptr || el == nullptr) {
             return false;
@@ -653,7 +607,6 @@ private:
     std::unique_ptr<SDLFileInterface> m_file;
     Rml::Context* m_context = nullptr;
     bool m_initialized = false;
-    bool m_mouse_captured = false;
 
     std::unordered_map<TouchKey, ActiveTouch, TouchKeyHash> m_touches;
     Rml::TouchId m_next_touch_id{1};
