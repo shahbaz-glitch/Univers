@@ -40,10 +40,7 @@ material {
 
 vertex {
     void materialVertex(inout MaterialVertexInputs material) {
-        // RmlUi 6.3 evaluates gradients in untranslated element-local pixel space.
-        vec2 localPos = material.worldPosition.xy;
-        material.uv0 = localPos;
-        vec4 pos = vec4(localPos + materialParams.translation, 0.0, 1.0);
+        vec4 pos = vec4(material.worldPosition.xy + materialParams.translation, 0.0, 1.0);
         material.worldPosition = materialParams.transform * pos;
     }
 }
@@ -58,6 +55,7 @@ fragment {
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
 
+        // RmlUi 6.3 provides exact gradient-space coordinates in uv0 (inTexCoord0).
         vec2 p = getUV0();
         float mode = materialParams.gradParams.x;
         float t = 0.0;
