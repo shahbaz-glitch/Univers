@@ -62,7 +62,7 @@ constexpr uint32_t kGradientLutWidth       = 256;
 constexpr size_t kMaxBlendOrder            = 32767;
 constexpr size_t kFrameRingSize            = 3;
 constexpr uint64_t kResourceRetireFrames   = 5;
-constexpr size_t kMaxFullResLayerTargets   = 8;
+constexpr size_t kMaxFullResLayerTargets   = 12;
 constexpr size_t kMaxHalfResLayerTargets   = 4;
 constexpr uint32_t kIdleLayerReclaimFrames = 180;
 
@@ -176,8 +176,18 @@ void BakeGradientLut(
         return;
     }
 
-    const float first_pos = stops.front().position.number;
-    const float last_pos  = stops.back().position.number;
+    auto stop_pos = [](const Rml::ColorStop& s) -> float {
+        return s.position.unit == Rml::Unit::PERCENT
+            ? (s.position.number * 0.01f)
+            : s.position.number;
+    };
+
+    auto to_byte = [](float v) -> Rml::byte {
+        return static_cast<Rml::byte>(std::clamp<long>(std::lround(v), 0L, 255L));
+    };
+
+    const float first_pos = stop_pos(stops.front());
+    const float last_pos  = stop_pos(stops.back());
     const float span      = last_pos - first_pos;
 
     float sample_min = 0.0f;
@@ -198,24 +208,26 @@ void BakeGradientLut(
         const float pos  = sample_min + frac * (sample_max - sample_min);
 
         Rml::ColourbPremultiplied c{};
-        if (pos <= stops.front().position.number) {
+        if (pos <= first_pos) {
             c = stops.front().color;
-        } else if (pos >= stops.back().position.number) {
+        } else if (pos >= last_pos) {
             c = stops.back().color;
         } else {
             size_t idx = 0;
-            while (idx + 1 < stops.size() && stops[idx + 1].position.number < pos) {
+            while (idx + 1 < stops.size() && stop_pos(stops[idx + 1]) < pos) {
                 ++idx;
             }
             const auto& a = stops[idx];
             const auto& b = stops[std::min(idx + 1, stops.size() - 1)];
-            const float seg = b.position.number - a.position.number;
-            const float f   = seg > 1e-6f ? std::clamp((pos - a.position.number) / seg, 0.0f, 1.0f) : 1.0f;
+            const float pos_a = stop_pos(a);
+            const float pos_b = stop_pos(b);
+            const float seg   = pos_b - pos_a;
+            const float f     = seg > 1e-6f ? std::clamp((pos - pos_a) / seg, 0.0f, 1.0f) : 1.0f;
 
-            c.red   = static_cast<Rml::byte>(std::lround(a.color.red   + (b.color.red   - a.color.red)   * f));
-            c.green = static_cast<Rml::byte>(std::lround(a.color.green + (b.color.green - a.color.green) * f));
-            c.blue  = static_cast<Rml::byte>(std::lround(a.color.blue  + (b.color.blue  - a.color.blue)  * f));
-            c.alpha = static_cast<Rml::byte>(std::lround(a.color.alpha + (b.color.alpha - a.color.alpha) * f));
+            c.red   = to_byte(a.color.red   + (b.color.red   - a.color.red)   * f);
+            c.green = to_byte(a.color.green + (b.color.green - a.color.green) * f);
+            c.blue  = to_byte(a.color.blue  + (b.color.blue  - a.color.blue)  * f);
+            c.alpha = to_byte(a.color.alpha + (b.color.alpha - a.color.alpha) * f);
         }
 
         out_rgba[i * 4 + 0] = c.red;
@@ -1124,8 +1136,16 @@ public:
             return 0;
         }
 
-        const Rml::ColorStopList stops =
-            Rml::Get(parameters, "color_stop_list", Rml::ColorStopList());
+        const auto stop_it = parameters.find("color_stop_list");
+        if (stop_it == parameters.end() ||
+            stop_it->second.GetType() != Rml::Variant::COLORSTOPLIST) {
+            return 0;
+        }
+        const Rml::ColorStopList& stops =
+            stop_it->second.GetReference<Rml::ColorStopList>();
+        if (stops.empty()) {
+            return 0;
+        }
 
         float first_stop = 0.0f;
         float inv_span = 1.0f;
