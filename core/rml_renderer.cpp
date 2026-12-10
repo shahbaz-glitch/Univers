@@ -37,21 +37,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
-#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-struct GradDiagService {
-    uint32_t version = 1;
-    const char* (*get_report)() = nullptr;
-};
 
 namespace {
 
@@ -69,80 +62,6 @@ constexpr uint64_t kResourceRetireFrames   = 5;
 constexpr size_t kMaxFullResLayerTargets   = 16;
 constexpr size_t kMaxHalfResLayerTargets   = 4;
 constexpr uint32_t kIdleLayerReclaimFrames = 180;
-
-struct GradDiagState {
-    bool mat_loaded = false;
-    bool layers_ok = false;
-    int compile_calls = 0;
-    int compile_ok = 0;
-    std::string fail_reason = "none";
-    std::string last_name = "-";
-    std::string param_keys = "-";
-    float p0x = 0.0f, p0y = 0.0f, p1x = 0.0f, p1y = 0.0f;
-    size_t stops_n = 0;
-    float s0_num = 0.0f, sm_num = 0.0f, sl_num = 0.0f;
-    int s0_unit = 0, sm_unit = 0, sl_unit = 0;
-    uint8_t sm_rgba[4]{};
-    uint8_t lut_mid[4]{};
-    uint8_t lut_max_a = 0;
-
-    int render_calls_cur = 0;
-    int render_calls_last = 0;
-    int render_calls_total = 0;
-    std::string render_status = "none";
-    float min_px = 0.0f, max_px = 0.0f, min_py = 0.0f, max_py = 0.0f;
-    float min_u = 0.0f, max_u = 0.0f, min_v = 0.0f, max_v = 0.0f;
-    uint8_t vcol[4]{};
-    float tr_x = 0.0f, tr_y = 0.0f;
-    int clip_on = 0;
-    int clip_idx = -1;
-    int layer_h = 0;
-    int scissor_on = 0;
-};
-
-GradDiagState g_grad_diag;
-
-const char* GetGradDiagReport() {
-    static std::string out;
-    char buf[1024];
-    std::snprintf(
-        buf, sizeof(buf),
-        "mat=%d lyr=%d | cmp=%d/%d (%s) name=%s\n"
-        "keys=%s\n"
-        "p0=(%.1f,%.1f) p1=(%.1f,%.1f) stops=%zu\n"
-        "s0=%.2f(u%d) sm=%.2f(u%d rgba=%u,%u,%u,%u) sl=%.2f(u%d)\n"
-        "lut_mid=(%u,%u,%u,%u) lut_maxA=%u\n"
-        "rnd=%d(tot=%d %s) clip=%d(idx=%d) lh=%d sc=%d\n"
-        "pos=[%.1f..%.1f, %.1f..%.1f] tr=(%.1f,%.1f)\n"
-        "uv0=[%.2f..%.2f, %.2f..%.2f] col=(%u,%u,%u,%u)",
-        g_grad_diag.mat_loaded ? 1 : 0,
-        g_grad_diag.layers_ok ? 1 : 0,
-        g_grad_diag.compile_ok,
-        g_grad_diag.compile_calls,
-        g_grad_diag.fail_reason.c_str(),
-        g_grad_diag.last_name.c_str(),
-        g_grad_diag.param_keys.c_str(),
-        g_grad_diag.p0x, g_grad_diag.p0y, g_grad_diag.p1x, g_grad_diag.p1y,
-        g_grad_diag.stops_n,
-        g_grad_diag.s0_num, g_grad_diag.s0_unit,
-        g_grad_diag.sm_num, g_grad_diag.sm_unit,
-        g_grad_diag.sm_rgba[0], g_grad_diag.sm_rgba[1], g_grad_diag.sm_rgba[2], g_grad_diag.sm_rgba[3],
-        g_grad_diag.sl_num, g_grad_diag.sl_unit,
-        g_grad_diag.lut_mid[0], g_grad_diag.lut_mid[1], g_grad_diag.lut_mid[2], g_grad_diag.lut_mid[3],
-        g_grad_diag.lut_max_a,
-        g_grad_diag.render_calls_last,
-        g_grad_diag.render_calls_total,
-        g_grad_diag.render_status.c_str(),
-        g_grad_diag.clip_on, g_grad_diag.clip_idx, g_grad_diag.layer_h, g_grad_diag.scissor_on,
-        g_grad_diag.min_px, g_grad_diag.max_px, g_grad_diag.min_py, g_grad_diag.max_py,
-        g_grad_diag.tr_x, g_grad_diag.tr_y,
-        g_grad_diag.min_u, g_grad_diag.max_u, g_grad_diag.min_v, g_grad_diag.max_v,
-        g_grad_diag.vcol[0], g_grad_diag.vcol[1], g_grad_diag.vcol[2], g_grad_diag.vcol[3]);
-    out = buf;
-    return out.c_str();
-}
-
-GradDiagService g_grad_diag_service{1, &GetGradDiagReport};
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -231,6 +150,7 @@ filament::math::mat4f MakeRowMajorMat4(
 void BakeGradientLut(
     const Rml::ColorStopList& stops,
     bool repeating,
+    float grad_length,
     float& out_first_stop,
     float& out_inv_span,
     std::array<uint8_t, kGradientLutWidth * 4>& out_rgba) {
@@ -256,7 +176,11 @@ void BakeGradientLut(
         return;
     }
 
-    auto stop_pos = [](const Rml::ColorStop& s) -> float {
+    // RmlUi 6.3 normalizes percent stops to [0..1]; pixel stops divide by gradient length.
+    auto stop_pos = [grad_length](const Rml::ColorStop& s) -> float {
+        if (s.position.unit == Rml::Unit::PX && grad_length > 1e-5f) {
+            return s.position.number / grad_length;
+        }
         return s.position.number;
     };
 
@@ -321,11 +245,6 @@ public:
         filament::VertexBuffer* vb = nullptr;
         filament::IndexBuffer* ib = nullptr;
         uint32_t index_count = 0;
-        float min_px = 0.0f, max_px = 0.0f;
-        float min_py = 0.0f, max_py = 0.0f;
-        float min_u = 0.0f, max_u = 0.0f;
-        float min_v = 0.0f, max_v = 0.0f;
-        uint8_t col[4]{};
     };
 
     enum class FilterKind {
@@ -362,15 +281,18 @@ public:
     struct DrawCommand {
         DrawKind kind = DrawKind::UiGeometry;
 
+        // UiGeometry & GradientGeometry fields
         CompiledGeometry* geometry = nullptr;
         filament::Texture* texture = nullptr;
         filament::math::mat4f transform{};
         Rml::Vector2f translation{0.0f, 0.0f};
 
+        // GradientGeometry fields
         filament::math::float4 grad_geom{0.0f, 0.0f, 1.0f, 0.0f};
         filament::math::float4 grad_params{0.0f, 0.0f, 0.0f, 0.0f};
         filament::math::float4 stop_range{0.0f, 1.0f, 0.0f, 0.0f};
 
+        // EffectQuad fields
         filament::Texture* mask_texture = nullptr;
         filament::math::float4 rect{0.0f, 0.0f, 0.0f, 0.0f};
         filament::math::float4 uv_rect{0.0f, 1.0f, 1.0f, -1.0f};
@@ -381,6 +303,7 @@ public:
         filament::math::mat4f color_matrix{};
         filament::math::float4 color_offset{0.0f, 0.0f, 0.0f, 0.0f};
 
+        // Shared scissor
         bool scissor_enabled = false;
         Rml::Rectanglei scissor_region{};
     };
@@ -479,8 +402,14 @@ public:
             .build(*m_engine);
 
         m_layers_supported = (m_effect_material != nullptr && m_clear_skybox != nullptr);
-        g_grad_diag.mat_loaded = (m_gradient_material != nullptr);
-        g_grad_diag.layers_ok  = m_layers_supported;
+        if (!m_layers_supported) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_effect.filamat missing; offscreen layers disabled.");
+        }
+        if (m_gradient_material == nullptr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_gradient.filamat missing; CSS gradients disabled.");
+        }
 
         m_white_texture = CreateTextureFromRGBA(kWhitePixel, 1, 1);
         if (m_white_texture == nullptr) {
@@ -658,6 +587,7 @@ public:
         m_clip_mask_enabled = false;
         m_clip_mask_inverted = false;
         m_clip_mask_target_idx = -1;
+        m_clip_mask_layer = 0;
         m_layers_supported = false;
         m_engine = nullptr;
     }
@@ -722,6 +652,7 @@ public:
         }
     }
 
+    // Must run strictly BEFORE filament::Renderer::beginFrame().
     void PrepareFrame(Rml::Context* ctx) {
         if (m_engine == nullptr || ctx == nullptr) {
             return;
@@ -740,10 +671,12 @@ public:
         RetireStaleMaterialInstances(m_frame_slot);
         FlushReadyRetiredResources();
 
+        // Unpin previous frame's main-view pins; owner_refs of long-lived masks stay intact.
         for (LayerTarget& lt : m_layer_pool) {
             lt.pinned_until_main_view = false;
         }
 
+        // Non-blocking VRAM reclamation when offscreen layers stay idle.
         if (!m_used_layers_this_frame && !m_layer_pool.empty()) {
             if (++m_idle_layer_frames >= kIdleLayerReclaimFrames) {
                 TryReclaimIdleLayerTargets();
@@ -759,6 +692,7 @@ public:
         m_clip_mask_enabled = false;
         m_clip_mask_inverted = false;
         m_clip_mask_target_idx = -1;
+        m_clip_mask_layer = 0;
 
         m_layer_records.clear();
         m_layer_stack.clear();
@@ -775,13 +709,10 @@ public:
         m_scissor_region = {};
         m_current_transform = filament::math::mat4f();
 
-        g_grad_diag.render_calls_cur = 0;
-
         ctx->Update();
         ctx->Render();
 
-        g_grad_diag.render_calls_last = g_grad_diag.render_calls_cur;
-
+        // Finalize any open clip-mask state and release per-frame layer refs cleanly.
         FlushPendingClipContent();
         if (m_clip_mask_target_idx >= 0) {
             ReleaseTargetRef(m_clip_mask_target_idx);
@@ -789,6 +720,7 @@ public:
         }
         m_clip_mask_enabled = false;
         m_clip_mask_inverted = false;
+        m_clip_mask_layer = 0;
 
         for (LayerRecord& rec : m_layer_records) {
             if (rec.target_index >= 0) {
@@ -806,6 +738,7 @@ public:
         }
     }
 
+    // Must ONLY submit renderer->render(view) calls — zero mutations inside beginFrame().
     void Render(filament::Renderer* renderer) {
         m_rendered_since_prep = true;
         if (renderer == nullptr || m_in_scene_slot < 0) {
@@ -825,6 +758,10 @@ public:
             renderer->render(m_ui_view);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Core Geometry, Textures, Scissor & Transform
+    // -------------------------------------------------------------------------
 
     Rml::CompiledGeometryHandle CompileGeometry(
         Rml::Span<const Rml::Vertex> vertices,
@@ -892,35 +829,12 @@ public:
                       filament::IndexBuffer::BufferDescriptor(
                           ib_copy, ib_bytes, FreeAllocatedBuffer));
 
-        auto* geom = new (std::nothrow) CompiledGeometry{};
+        auto* geom = new (std::nothrow) CompiledGeometry{vb, ib, index_count};
         if (geom == nullptr) {
             m_engine->destroy(vb);
             m_engine->destroy(ib);
             return 0;
         }
-
-        geom->vb = vb;
-        geom->ib = ib;
-        geom->index_count = index_count;
-
-        float min_px = vertices[0].position.x, max_px = min_px;
-        float min_py = vertices[0].position.y, max_py = min_py;
-        float min_u  = vertices[0].tex_coord.x, max_u = min_u;
-        float min_v  = vertices[0].tex_coord.y, max_v = min_v;
-        for (const Rml::Vertex& v : vertices) {
-            min_px = std::min(min_px, v.position.x); max_px = std::max(max_px, v.position.x);
-            min_py = std::min(min_py, v.position.y); max_py = std::max(max_py, v.position.y);
-            min_u  = std::min(min_u,  v.tex_coord.x); max_u = std::max(max_u,  v.tex_coord.x);
-            min_v  = std::min(min_v,  v.tex_coord.y); max_v = std::max(max_v,  v.tex_coord.y);
-        }
-        geom->min_px = min_px; geom->max_px = max_px;
-        geom->min_py = min_py; geom->max_py = max_py;
-        geom->min_u  = min_u;  geom->max_u  = max_u;
-        geom->min_v  = min_v;  geom->max_v  = max_v;
-        geom->col[0] = vertices[0].colour.red;
-        geom->col[1] = vertices[0].colour.green;
-        geom->col[2] = vertices[0].colour.blue;
-        geom->col[3] = vertices[0].colour.alpha;
 
         m_live_geometries.insert(geom);
         return reinterpret_cast<Rml::CompiledGeometryHandle>(geom);
@@ -996,6 +910,9 @@ public:
         if (pixels == nullptr || w <= 0 || h <= 0 ||
             static_cast<uint32_t>(w) > kMaxTextureDim ||
             static_cast<uint32_t>(h) > kMaxTextureDim) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: failed to decode '%s' (%dx%d).",
+                        source.c_str(), w, h);
             if (pixels != nullptr) {
                 stbi_image_free(pixels);
             }
@@ -1078,6 +995,10 @@ public:
         m_current_transform = ToFilamentMat4(transform);
     }
 
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Clip Mask (Set, SetInverse, Intersect)
+    // -------------------------------------------------------------------------
+
     void EnableClipMask(bool enable) override {
         if (!m_layers_supported || m_engine == nullptr) {
             return;
@@ -1117,6 +1038,7 @@ public:
 
         const uint32_t uw = static_cast<uint32_t>(m_width);
         const uint32_t uh = static_cast<uint32_t>(m_height);
+        const Rml::LayerHandle owner_layer = CurrentLayerHandle();
 
         if (operation == Rml::ClipMaskOperation::Set ||
             operation == Rml::ClipMaskOperation::SetInverse ||
@@ -1137,10 +1059,12 @@ public:
                 ReleaseTargetRef(m_clip_mask_target_idx);
             }
             m_clip_mask_target_idx = new_mask_idx;
+            m_clip_mask_layer = owner_layer;
             m_clip_mask_inverted = (operation == Rml::ClipMaskOperation::SetInverse);
             return;
         }
 
+        // ClipMaskOperation::Intersect
         const int geom_idx = AcquireLayerTarget(uw, uh);
         if (geom_idx < 0) {
             return;
@@ -1182,24 +1106,18 @@ public:
         ReleaseTargetRef(geom_idx);
         ReleaseTargetRef(m_clip_mask_target_idx);
         m_clip_mask_target_idx = combined_idx;
+        m_clip_mask_layer = owner_layer;
         m_clip_mask_inverted = false;
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — CSS Gradients (linear, radial, conic + repeating)
+    // -------------------------------------------------------------------------
 
     Rml::CompiledShaderHandle CompileShader(
         const Rml::String& name,
         const Rml::Dictionary& parameters) override {
-        ++g_grad_diag.compile_calls;
-        g_grad_diag.last_name = name.c_str();
-        g_grad_diag.param_keys.clear();
-        for (const auto& kv : parameters) {
-            if (!g_grad_diag.param_keys.empty()) g_grad_diag.param_keys += " ";
-            g_grad_diag.param_keys += kv.first.c_str();
-            g_grad_diag.param_keys += ":t";
-            g_grad_diag.param_keys += std::to_string(static_cast<int>(kv.second.GetType()));
-        }
-
         if (m_engine == nullptr || m_gradient_material == nullptr) {
-            g_grad_diag.fail_reason = "no_mat";
             return 0;
         }
 
@@ -1207,15 +1125,18 @@ public:
         bool repeating = Rml::Get(parameters, "repeating", false);
         filament::math::float4 geom{0.0f, 0.0f, 1.0f, 0.0f};
         float angle = 0.0f;
+        const float grad_length = Rml::Get(parameters, "length", 0.0f);
 
         if (name == "linear-gradient" || name == "repeating-linear-gradient") {
             mode = 0.0f;
             if (name == "repeating-linear-gradient") repeating = true;
             const Rml::Vector2f p0 = Rml::Get(parameters, "p0", Rml::Vector2f(0.0f, 0.0f));
             const Rml::Vector2f p1 = Rml::Get(parameters, "p1", Rml::Vector2f(0.0f, 1.0f));
-            geom = {p0.x, p0.y, p1.x - p0.x, p1.y - p0.y};
-            g_grad_diag.p0x = p0.x; g_grad_diag.p0y = p0.y;
-            g_grad_diag.p1x = p1.x; g_grad_diag.p1y = p1.y;
+            const float vx = p1.x - p0.x;
+            const float vy = p1.y - p0.y;
+            const float len_sq = vx * vx + vy * vy;
+            const float inv_len_sq = len_sq > 1e-6f ? (1.0f / len_sq) : 0.0f;
+            geom = {p0.x, p0.y, vx * inv_len_sq, vy * inv_len_sq};
         } else if (name == "radial-gradient" || name == "repeating-radial-gradient") {
             mode = 1.0f;
             if (name == "repeating-radial-gradient") repeating = true;
@@ -1234,61 +1155,33 @@ public:
             angle = Rml::Get(parameters, "angle", 0.0f);
             geom = {center.x, center.y, 0.0f, 0.0f};
         } else {
-            g_grad_diag.fail_reason = "bad_name";
             return 0;
         }
 
         const auto stop_it = parameters.find("color_stop_list");
-        if (stop_it == parameters.end()) {
-            g_grad_diag.fail_reason = "no_stops_key";
-            return 0;
-        }
-        if (stop_it->second.GetType() != Rml::Variant::COLORSTOPLIST) {
-            g_grad_diag.fail_reason = "bad_stops_type";
+        if (stop_it == parameters.end() ||
+            stop_it->second.GetType() != Rml::Variant::COLORSTOPLIST) {
             return 0;
         }
         const Rml::ColorStopList& stops =
             stop_it->second.GetReference<Rml::ColorStopList>();
-        g_grad_diag.stops_n = stops.size();
         if (stops.empty()) {
-            g_grad_diag.fail_reason = "empty_stops";
             return 0;
         }
-
-        const auto& s0 = stops.front();
-        const auto& sm = stops[stops.size() / 2];
-        const auto& sl = stops.back();
-        g_grad_diag.s0_num  = s0.position.number; g_grad_diag.s0_unit = static_cast<int>(s0.position.unit);
-        g_grad_diag.sm_num  = sm.position.number; g_grad_diag.sm_unit = static_cast<int>(sm.position.unit);
-        g_grad_diag.sm_rgba[0] = sm.color.red; g_grad_diag.sm_rgba[1] = sm.color.green;
-        g_grad_diag.sm_rgba[2] = sm.color.blue; g_grad_diag.sm_rgba[3] = sm.color.alpha;
-        g_grad_diag.sl_num  = sl.position.number; g_grad_diag.sl_unit = static_cast<int>(sl.position.unit);
 
         float first_stop = 0.0f;
         float inv_span = 1.0f;
         std::array<uint8_t, kGradientLutWidth * 4> lut_rgba{};
-        BakeGradientLut(stops, repeating, first_stop, inv_span, lut_rgba);
-
-        uint8_t max_a = 0;
-        for (uint32_t i = 0; i < kGradientLutWidth; ++i) {
-            max_a = std::max(max_a, lut_rgba[i * 4 + 3]);
-        }
-        g_grad_diag.lut_max_a = max_a;
-        g_grad_diag.lut_mid[0] = lut_rgba[128 * 4 + 0];
-        g_grad_diag.lut_mid[1] = lut_rgba[128 * 4 + 1];
-        g_grad_diag.lut_mid[2] = lut_rgba[128 * 4 + 2];
-        g_grad_diag.lut_mid[3] = lut_rgba[128 * 4 + 3];
+        BakeGradientLut(stops, repeating, grad_length, first_stop, inv_span, lut_rgba);
 
         filament::Texture* ramp_tex = CreateTextureFromRGBA(lut_rgba.data(), kGradientLutWidth, 1);
         if (ramp_tex == nullptr) {
-            g_grad_diag.fail_reason = "ramp_tex_fail";
             return 0;
         }
 
         auto* shader = new (std::nothrow) CompiledShader{};
         if (shader == nullptr) {
             m_engine->destroy(ramp_tex);
-            g_grad_diag.fail_reason = "oom";
             return 0;
         }
 
@@ -1299,8 +1192,6 @@ public:
 
         m_live_textures.insert(ramp_tex);
         m_live_shaders.insert(shader);
-        ++g_grad_diag.compile_ok;
-        g_grad_diag.fail_reason = "ok";
         return reinterpret_cast<Rml::CompiledShaderHandle>(shader);
     }
 
@@ -1309,11 +1200,7 @@ public:
         Rml::CompiledGeometryHandle geometry_handle,
         Rml::Vector2f translation,
         Rml::TextureHandle /*texture*/) override {
-        ++g_grad_diag.render_calls_cur;
-        ++g_grad_diag.render_calls_total;
-
         if (shader_handle == 0 || geometry_handle == 0 || m_gradient_material == nullptr) {
-            g_grad_diag.render_status = "null_handle";
             return;
         }
 
@@ -1323,27 +1210,12 @@ public:
             m_live_geometries.find(geom) == m_live_geometries.end() ||
             shader->ramp_texture == nullptr ||
             m_live_textures.find(shader->ramp_texture) == m_live_textures.end()) {
-            g_grad_diag.render_status = "not_live";
             return;
         }
 
         if (IsScissorEmpty()) {
-            g_grad_diag.render_status = "scissor_empty";
             return;
         }
-
-        g_grad_diag.render_status = "ok";
-        g_grad_diag.min_px = geom->min_px; g_grad_diag.max_px = geom->max_px;
-        g_grad_diag.min_py = geom->min_py; g_grad_diag.max_py = geom->max_py;
-        g_grad_diag.min_u  = geom->min_u;  g_grad_diag.max_u  = geom->max_u;
-        g_grad_diag.min_v  = geom->min_v;  g_grad_diag.max_v  = geom->max_v;
-        std::memcpy(g_grad_diag.vcol, geom->col, 4);
-        g_grad_diag.tr_x = translation.x;
-        g_grad_diag.tr_y = translation.y;
-        g_grad_diag.clip_on = m_clip_mask_enabled ? 1 : 0;
-        g_grad_diag.clip_idx = m_clip_mask_target_idx;
-        g_grad_diag.layer_h = static_cast<int>(CurrentLayerHandle());
-        g_grad_diag.scissor_on = m_scissor_enabled ? 1 : 0;
 
         DrawCommand cmd{};
         cmd.kind            = DrawKind::GradientGeometry;
@@ -1373,6 +1245,10 @@ public:
             delete shader;
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Full Offscreen Layers, Blur, Mask & Filters
+    // -------------------------------------------------------------------------
 
     Rml::LayerHandle PushLayer() override {
         if (!m_layers_supported || m_engine == nullptr) {
@@ -1684,9 +1560,10 @@ public:
         const bool dst_clipped =
             m_clip_mask_enabled &&
             m_clip_mask_target_idx >= 0 &&
-            destination == CurrentLayerHandle() &&
+            destination == m_clip_mask_layer &&
             blend_mode == Rml::BlendMode::Blend;
 
+        // Fast path: single MaskImage compositing directly onto destination
         if (active_filters.size() == 1 &&
             active_filters[0]->kind == FilterKind::MaskImage &&
             active_filters[0]->mask_texture != nullptr &&
@@ -1723,6 +1600,7 @@ public:
             return;
         }
 
+        // Run filter chain, freeing intermediate temp targets immediately after each step
         const filament::math::float4 uv_clamp = ComputeScissorUvClamp();
         for (const CompiledFilter* f : active_filters) {
             filament::Texture* cur_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
@@ -1888,7 +1766,9 @@ private:
 
     void PushDrawToActiveLayer(const DrawCommand& cmd) {
         const Rml::LayerHandle active_layer = CurrentLayerHandle();
-        if (m_clip_mask_enabled && m_clip_mask_target_idx >= 0) {
+        if (m_clip_mask_enabled &&
+            m_clip_mask_target_idx >= 0 &&
+            active_layer == m_clip_mask_layer) {
             if (!m_clip_content_draws.empty() && m_clip_content_layer != active_layer) {
                 FlushPendingClipContent();
             }
@@ -2031,10 +1911,7 @@ private:
                       filament::IndexBuffer::BufferDescriptor(
                           ib_copy, ib_bytes, FreeAllocatedBuffer));
 
-        m_unit_quad = CompiledGeometry{};
-        m_unit_quad.vb = vb;
-        m_unit_quad.ib = ib;
-        m_unit_quad.index_count = 6;
+        m_unit_quad = CompiledGeometry{vb, ib, 6};
         return true;
     }
 
@@ -2141,6 +2018,9 @@ private:
              req_h == static_cast<uint32_t>(m_height));
         const size_t max_allowed = is_full_res ? kMaxFullResLayerTargets : kMaxHalfResLayerTargets;
         if (matching_count >= max_allowed) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: layer target cap (%zu) reached for %ux%u.",
+                        max_allowed, req_w, req_h);
             return -1;
         }
 
@@ -2562,6 +2442,8 @@ private:
             !EnsureTexturedPool(m_frame_slot, m_textured_used_in_slot + need_textured) ||
             !EnsureGradientPool(m_frame_slot, m_gradient_used_in_slot + need_gradient) ||
             !EnsureEffectPool(m_frame_slot, m_effect_used_in_slot + need_effect)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: MaterialInstance pool allocation failed.");
             return false;
         }
 
@@ -2679,8 +2561,13 @@ private:
             builder.globalBlendOrderEnabled(i, true);
         }
 
-        return builder.build(*m_engine, entity) ==
-               filament::RenderableManager::Builder::Result::Success;
+        if (builder.build(*m_engine, entity) !=
+            filament::RenderableManager::Builder::Result::Success) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: RenderableManager::Builder::build failed.");
+            return false;
+        }
+        return true;
     }
 
     filament::Texture* CreateTextureFromRGBA(const uint8_t* rgba, uint32_t w, uint32_t h) {
@@ -3079,6 +2966,7 @@ private:
     bool m_clip_mask_enabled = false;
     bool m_clip_mask_inverted = false;
     int m_clip_mask_target_idx = -1;
+    Rml::LayerHandle m_clip_mask_layer = 0;
 
     std::vector<LayerRecord> m_layer_records;
     std::vector<Rml::LayerHandle> m_layer_stack;
@@ -3103,14 +2991,15 @@ private:
 
 FilamentRmlRenderInterface* g_active_renderer = nullptr;
 
+// -----------------------------------------------------------------------------
+// Module 1: Renderer Host (InitPriority = -10, RenderLayer = 1000)
+// -----------------------------------------------------------------------------
+
 class RmlRendererModule final : public api::Module {
 public:
     const char* name() const override { return "rml_renderer"; }
 
     void onInit() override {
-        g_grad_diag = GradDiagState{};
-        api::provide("grad_diag", &g_grad_diag_service);
-
         filament::Engine* engine = api::engine();
         if (engine == nullptr) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -3163,6 +3052,10 @@ public:
 private:
     std::unique_ptr<FilamentRmlRenderInterface> m_renderer;
 };
+
+// -----------------------------------------------------------------------------
+// Module 2: Pre-beginFrame UI Frame Prep (InitPriority = 9000, RenderLayer = 999)
+// -----------------------------------------------------------------------------
 
 class RmlFramePrepModule final : public api::Module {
 public:
