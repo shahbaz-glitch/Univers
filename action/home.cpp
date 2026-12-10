@@ -111,7 +111,6 @@ constexpr float kAutoScrollSnappiness      = 18.0f;
 
 ChatHistorySyncFn g_history_sync_callback = nullptr;
 ChatNewSessionFn  g_new_session_callback  = nullptr;
-bool g_module_alive = false;
 
 enum class TouchTarget {
     None,
@@ -148,7 +147,7 @@ struct InputState {
     bool chat_area_configured = false;
     bool first_line_shifted = false;
     bool updating = false;
-    bool input_dirty = false;
+    bool input_sync_pending = false;
     bool app_in_background = false;
 
     int last_line_count = 0;
@@ -379,7 +378,7 @@ void ClearTextSelection(InputState& state) {
     }
 }
 
-void DismissKeyboardNow(InputState& state) {
+void DismissKeyboard(InputState& state) {
     if (KeyboardService* kb = GetKeyboardService(); kb != nullptr && kb->dismiss != nullptr) {
         kb->dismiss();
         return;
@@ -387,15 +386,6 @@ void DismissKeyboardNow(InputState& state) {
     if (state.input != nullptr) {
         state.input->Blur();
     }
-}
-
-void PostDismissKeyboard() {
-    api::post([] {
-        if (!g_module_alive) {
-            return;
-        }
-        DismissKeyboardNow(State());
-    });
 }
 
 // -----------------------------------------------------------------------------
@@ -470,17 +460,14 @@ bool BindFromContext() {
 // -----------------------------------------------------------------------------
 
 Rml::ElementText* GetTextElement(Rml::Element* element) {
-    if (!element) {
+    if (!element || element->GetNumChildren(true) < 1) {
         return nullptr;
     }
-    const int count = element->GetNumChildren(true);
-    for (int i = 0; i < count; ++i) {
-        Rml::Element* child = element->GetChild(i);
-        if (child != nullptr && child->GetTagName() == "#text") {
-            return static_cast<Rml::ElementText*>(child);
-        }
+    Rml::Element* child = element->GetChild(0);
+    if (!child || child->GetTagName() != "#text") {
+        return nullptr;
     }
-    return nullptr;
+    return static_cast<Rml::ElementText*>(child);
 }
 
 Rml::Element* GetBubbleContentElement(Rml::Element* bubble) {
@@ -1311,7 +1298,7 @@ int CountWrappedLines(Rml::ElementText* text_element, float available_width, flo
 
         line_begin += line_size;
         ++line_count;
-    } while (!last_line && line_begin < static_cast<int>(text.size()) && line_count < 4096);
+    } while (!last_line);
 
     if (!counted_trailing_empty &&
         !text.empty() &&
@@ -1524,12 +1511,6 @@ void ResetMultiline(InputState& state) {
         StopScrollAnimation(state);
     }
 
-    const bool had_multiline_state =
-        state.first_line_shifted ||
-        state.word_break_configured ||
-        state.last_line_count > 0 ||
-        state.last_bar_height >= 0.0f;
-
     state.first_line_shifted = false;
     state.last_line_count = 0;
     state.last_max_rows = 1;
@@ -1540,32 +1521,23 @@ void ResetMultiline(InputState& state) {
     state.last_bar_height = -1.0f;
     state.last_value.clear();
 
-    if (!had_multiline_state) {
-        return;
-    }
-
-    if (state.word_break_configured && state.input) {
+    if (state.word_break_configured) {
         state.input->SetProperty("word-break", "break-word");
     }
     state.word_break_configured = false;
 
     SetClass(state.bar, "multiline", false);
 
-    if (state.scroll) {
-        state.scroll->RemoveProperty("width");
-        state.scroll->RemoveProperty("height");
-        state.scroll->SetScrollTop(0.0f);
-        state.scroll->SetScrollLeft(0.0f);
-    }
-    if (state.input) {
-        state.input->RemoveProperty("width");
-        state.input->RemoveProperty("height");
-        state.input->SetScrollTop(0.0f);
-        state.input->SetScrollLeft(0.0f);
-    }
-    if (state.bar) {
-        state.bar->RemoveProperty("height");
-    }
+    state.scroll->RemoveProperty("width");
+    state.scroll->RemoveProperty("height");
+    state.input->RemoveProperty("width");
+    state.input->RemoveProperty("height");
+    state.bar->RemoveProperty("height");
+
+    state.scroll->SetScrollTop(0.0f);
+    state.scroll->SetScrollLeft(0.0f);
+    state.input->SetScrollTop(0.0f);
+    state.input->SetScrollLeft(0.0f);
 
     SyncViewportAndChatLayout(state, false);
 }
@@ -1582,7 +1554,7 @@ void ToggleBarExpanded(InputState& state) {
         state.input->Focus();
     } else {
         CancelPendingLongPress(state);
-        PostDismissKeyboard();
+        DismissKeyboard(state);
 
         if (state.touch_target == TouchTarget::InputScroll) {
             ResetTouchScroll(state);
@@ -1684,8 +1656,16 @@ void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
 
     ResetMultiline(state);
 
-    state.input->SetValue(selected_text);
-    state.input_dirty = false;
+    state.input_sync_pending = false;
+    {
+        struct SetGuard {
+            bool& flag;
+            explicit SetGuard(bool& v) : flag(v) { flag = true; }
+            ~SetGuard() { flag = false; }
+        } set_guard(state.updating);
+
+        state.input->SetValue(selected_text);
+    }
     state.document->UpdateDocument();
 
     UpdateInput(state);
@@ -1721,6 +1701,8 @@ void SendCurrentMessage(InputState& state) {
         return;
     }
 
+    DismissKeyboard(state);
+
     ResetLastBubbleTap(state);
     ResetOverscrollImmediate(state);
     ClearCarriedMomentum(state);
@@ -1733,16 +1715,18 @@ void SendCurrentMessage(InputState& state) {
     ConfigureChatArea(state);
     Rml::Element* appended_bubble = AppendChatBubble(state, message);
 
+    state.input_sync_pending = false;
     {
-        struct SendClearGuard {
+        struct ClearGuard {
             bool& flag;
-            explicit SendClearGuard(bool& v) : flag(v) { flag = true; }
-            ~SendClearGuard() { flag = false; }
+            explicit ClearGuard(bool& v) : flag(v) { flag = true; }
+            ~ClearGuard() { flag = false; }
         } guard(state.updating);
 
+        state.input->SetSelectionRange(0, 0);
         state.input->SetValue("");
     }
-    state.input_dirty = false;
+
     ResetMultiline(state);
     SetClass(state.bar, "has-text", false);
 
@@ -1765,7 +1749,6 @@ void SendCurrentMessage(InputState& state) {
 
     NotifyHistoryChanged(state);
     StartSmoothScrollToBottom(state);
-    PostDismissKeyboard();
 }
 
 // -----------------------------------------------------------------------------
@@ -2065,9 +2048,9 @@ void SvcSyncInputLayout() {
         return;
     }
 
+    state.input_sync_pending = false;
     state.last_value = "\x01";
     state.last_line_count = 0;
-    state.input_dirty = false;
 
     state.document->UpdateDocument();
     UpdateInput(state);
@@ -2113,7 +2096,6 @@ public:
     void onInit() override {
         g_history_sync_callback = nullptr;
         g_new_session_callback  = nullptr;
-        g_module_alive = false;
         m_handles.clear();
         m_service_provided = false;
         State() = InputState{};
@@ -2125,7 +2107,6 @@ public:
         AttachRmlListeners();
         api::provide("chat", &g_chat_service);
         m_service_provided = true;
-        g_module_alive = true;
     }
 
     bool onEvent(const SDL_Event& event) override {
@@ -2589,9 +2570,9 @@ public:
             return;
         }
 
-        // 0. Process deferred textarea "change" safely outside WidgetTextInput event dispatch
-        if (state.input_dirty) {
-            state.input_dirty = false;
+        // 0. Flush deferred textarea change safely outside RmlUi's input event stack
+        if (state.input_sync_pending) {
+            state.input_sync_pending = false;
             UpdateInput(state);
         }
 
@@ -2734,8 +2715,6 @@ public:
     }
 
     void onShutdown() override {
-        g_module_alive = false;
-
         if (m_service_provided) {
             api::removeService("chat");
             m_service_provided = false;
@@ -2779,12 +2758,10 @@ private:
             }
         }));
 
-        // Never mutate CSS properties or call UpdateDocument() synchronously inside
-        // WidgetTextInput's "change" dispatch; flag dirty for the same-frame onUpdate().
         TrackHandle(api::on(state.input, "change", [](Rml::Event&) {
             InputState& st = State();
             if (!st.updating) {
-                st.input_dirty = true;
+                st.input_sync_pending = true;
             }
         }));
 
@@ -2820,7 +2797,7 @@ private:
             }
             const Rml::String& id = target->GetId();
             if (id == kBarId) {
-                st.input_dirty = true;
+                UpdateInput(st);
             } else if (id == kInputId || id == kScrollId || id == kChatId) {
                 SyncScroll(st, false, false);
             }
