@@ -54,6 +54,7 @@ constexpr const char* kRmlMaterialAssetPath = "materials/rml_ui.filamat";
 constexpr uint32_t kMaxTextureDim = 8192;
 constexpr size_t kMaxBlendOrder = 32767;
 constexpr size_t kFrameRingSize = 3;
+constexpr uint64_t kResourceRetireFrames = 5;
 constexpr size_t kLowMemoryPoolFloor = 16;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
@@ -142,6 +143,21 @@ public:
         Rml::Rectanglei scissor_region{};
     };
 
+    struct TexturedMiSlot {
+        filament::MaterialInstance* mi = nullptr;
+        filament::Texture* bound_texture = nullptr;
+    };
+
+    struct RetiredGeometry {
+        CompiledGeometry* geom = nullptr;
+        uint64_t destroy_after_frame = 0;
+    };
+
+    struct RetiredTexture {
+        filament::Texture* tex = nullptr;
+        uint64_t destroy_after_frame = 0;
+    };
+
     FilamentRmlRenderInterface(filament::Engine* engine, int width, int height)
         : m_engine(engine),
           m_width(std::max(1, width)),
@@ -225,11 +241,28 @@ public:
         }
 
         DetachActiveRenderableFromScene();
+        m_engine->flushAndWait();
+
+        // 1. Destroy all Renderables first
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             DestroyRenderableSlot(s);
         }
 
-        FlushAllDeferredDestroys();
+        // 2. Destroy all MaterialInstances BEFORE destroying any Texture
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
+                if (mi != nullptr) m_engine->destroy(mi);
+            }
+            m_solid_mi_pools[s].clear();
+
+            for (TexturedMiSlot& entry : m_textured_mi_pools[s]) {
+                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+            }
+            m_textured_mi_pools[s].clear();
+        }
+
+        // 3. Flush all retired geometries & textures
+        ForceFlushAllRetired();
 
         for (CompiledGeometry* geom : m_live_geometries) {
             if (geom != nullptr) {
@@ -239,7 +272,6 @@ public:
             }
         }
         m_live_geometries.clear();
-        m_gpu_geometries.clear();
 
         for (filament::Texture* tex : m_live_textures) {
             if (tex != nullptr) {
@@ -247,19 +279,6 @@ public:
             }
         }
         m_live_textures.clear();
-        m_gpu_textures.clear();
-
-        for (size_t s = 0; s < kFrameRingSize; ++s) {
-            for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
-                if (mi != nullptr) m_engine->destroy(mi);
-            }
-            m_solid_mi_pools[s].clear();
-
-            for (filament::MaterialInstance* mi : m_textured_mi_pools[s]) {
-                if (mi != nullptr) m_engine->destroy(mi);
-            }
-            m_textured_mi_pools[s].clear();
-        }
 
         if (m_white_texture != nullptr) {
             m_engine->destroy(m_white_texture);
@@ -311,23 +330,29 @@ public:
 
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             DestroyRenderableSlot(s);
+            RetireStaleTexturedMaterialInstances(s);
         }
-        FlushAllDeferredDestroys();
 
+        // Destroy all excess MaterialInstances before flushing retired textures
         for (size_t s = 0; s < kFrameRingSize; ++s) {
-            auto trim_pool = [this](std::vector<filament::MaterialInstance*>& pool) {
-                while (pool.size() > kLowMemoryPoolFloor) {
-                    filament::MaterialInstance* mi = pool.back();
-                    pool.pop_back();
-                    if (mi != nullptr) {
-                        m_engine->destroy(mi);
-                    }
-                }
-                pool.shrink_to_fit();
-            };
-            trim_pool(m_solid_mi_pools[s]);
-            trim_pool(m_textured_mi_pools[s]);
+            auto& solid = m_solid_mi_pools[s];
+            while (solid.size() > kLowMemoryPoolFloor) {
+                filament::MaterialInstance* mi = solid.back();
+                solid.pop_back();
+                if (mi != nullptr) m_engine->destroy(mi);
+            }
+            solid.shrink_to_fit();
+
+            auto& textured = m_textured_mi_pools[s];
+            while (textured.size() > kLowMemoryPoolFloor) {
+                filament::MaterialInstance* mi = textured.back().mi;
+                textured.pop_back();
+                if (mi != nullptr) m_engine->destroy(mi);
+            }
+            textured.shrink_to_fit();
         }
+
+        ForceFlushAllRetired();
 
         m_draw_commands.clear();
         m_draw_commands.shrink_to_fit();
@@ -352,13 +377,19 @@ public:
     }
 
     void BeginFrame() {
-        // Remove previous frame's entity from scene without destroying its GPU state yet.
         DetachActiveRenderableFromScene();
 
-        // Advance ring to the 3-frame-old slot and safely recycle only that slot.
+        ++m_frame_counter;
         m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
+
+        // 1. Destroy the 3-frame-old Renderable first
         DestroyRenderableSlot(m_frame_slot);
-        FlushDeferredSlot(m_frame_slot);
+
+        // 2. Destroy any MaterialInstance in this slot still referencing a released texture
+        RetireStaleTexturedMaterialInstances(m_frame_slot);
+
+        // 3. Only destroy retired geometries/textures after >= 5 frames AND 0 MaterialInstance refs
+        FlushReadyRetiredResources();
 
         m_draw_commands.clear();
         m_scissor_enabled = false;
@@ -404,11 +435,13 @@ public:
             filament::MaterialInstance* mi = nullptr;
 
             if (cmd.texture != nullptr) {
-                // Dedicated textured pool: NEVER binds m_white_texture.
-                mi = m_textured_mi_pools[m_frame_slot][textured_idx++];
-                mi->setParameter("albedo", cmd.texture, m_sampler);
+                TexturedMiSlot& slot = m_textured_mi_pools[m_frame_slot][textured_idx++];
+                mi = slot.mi;
+                if (slot.bound_texture != cmd.texture) {
+                    mi->setParameter("albedo", cmd.texture, m_sampler);
+                    slot.bound_texture = cmd.texture;
+                }
             } else {
-                // Dedicated solid pool: permanently bound to m_white_texture at creation.
                 mi = m_solid_mi_pools[m_frame_slot][solid_idx++];
             }
 
@@ -538,7 +571,6 @@ public:
         }
 
         m_live_geometries.insert(geom);
-        m_gpu_geometries.insert(geom);
         return reinterpret_cast<Rml::CompiledGeometryHandle>(geom);
     }
 
@@ -551,20 +583,19 @@ public:
         }
 
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
-        if (m_gpu_geometries.find(geom) == m_gpu_geometries.end()) {
+        if (m_live_geometries.find(geom) == m_live_geometries.end()) {
             return;
         }
 
         filament::Texture* tex = nullptr;
         if (texture != 0) {
             auto* candidate = reinterpret_cast<filament::Texture*>(texture);
-            if (m_gpu_textures.find(candidate) == m_gpu_textures.end()) {
+            if (m_live_textures.find(candidate) == m_live_textures.end()) {
                 return;
             }
             tex = candidate;
         }
 
-        // Skip zero-area or off-screen scissor draws immediately
         if (m_scissor_enabled) {
             const int x0 = std::clamp(m_scissor_region.Left(), 0, m_width);
             const int y0 = std::clamp(m_scissor_region.Top(), 0, m_height);
@@ -591,7 +622,8 @@ public:
         }
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
         if (m_live_geometries.erase(geom) > 0) {
-            m_pending_geometries[m_frame_slot].push_back(geom);
+            m_retired_geometries.push_back(
+                RetiredGeometry{geom, m_frame_counter + kResourceRetireFrames});
         }
     }
 
@@ -645,7 +677,6 @@ public:
             return 0;
         }
         m_live_textures.insert(tex);
-        m_gpu_textures.insert(tex);
         return reinterpret_cast<Rml::TextureHandle>(tex);
     }
 
@@ -676,7 +707,6 @@ public:
         }
 
         m_live_textures.insert(tex);
-        m_gpu_textures.insert(tex);
         return reinterpret_cast<Rml::TextureHandle>(tex);
     }
 
@@ -686,7 +716,8 @@ public:
         }
         auto* tex = reinterpret_cast<filament::Texture*>(texture);
         if (m_live_textures.erase(tex) > 0) {
-            m_pending_textures[m_frame_slot].push_back(tex);
+            m_retired_textures.push_back(
+                RetiredTexture{tex, m_frame_counter + kResourceRetireFrames});
         }
     }
 
@@ -760,34 +791,87 @@ private:
         m_renderable_built[slot] = false;
     }
 
-    void FlushDeferredSlot(size_t slot) {
+    // Destroys any MaterialInstance in `slot` whose bound_texture was released,
+    // guaranteeing no DescriptorSet holds a dangling FTexture handle when the
+    // texture is later destroyed.
+    void RetireStaleTexturedMaterialInstances(size_t slot) {
+        if (m_engine == nullptr) {
+            return;
+        }
+        auto& pool = m_textured_mi_pools[slot];
+        std::erase_if(pool, [this](const TexturedMiSlot& entry) {
+            if (entry.bound_texture != nullptr &&
+                m_live_textures.find(entry.bound_texture) == m_live_textures.end()) {
+                if (entry.mi != nullptr) {
+                    m_engine->destroy(entry.mi);
+                }
+                return true;
+            }
+            return false;
+        });
+    }
+
+    bool IsTextureBoundInAnyPool(const filament::Texture* tex) const {
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            for (const TexturedMiSlot& entry : m_textured_mi_pools[s]) {
+                if (entry.bound_texture == tex) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void FlushReadyRetiredResources() {
         if (m_engine == nullptr) {
             return;
         }
 
-        for (CompiledGeometry* geom : m_pending_geometries[slot]) {
-            if (geom != nullptr) {
-                m_gpu_geometries.erase(geom);
-                if (geom->vb != nullptr) m_engine->destroy(geom->vb);
-                if (geom->ib != nullptr) m_engine->destroy(geom->ib);
-                delete geom;
+        std::erase_if(m_retired_geometries, [this](const RetiredGeometry& item) {
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
             }
-        }
-        m_pending_geometries[slot].clear();
+            if (item.geom != nullptr) {
+                if (item.geom->vb != nullptr) m_engine->destroy(item.geom->vb);
+                if (item.geom->ib != nullptr) m_engine->destroy(item.geom->ib);
+                delete item.geom;
+            }
+            return true;
+        });
 
-        for (filament::Texture* tex : m_pending_textures[slot]) {
-            if (tex != nullptr) {
-                m_gpu_textures.erase(tex);
-                m_engine->destroy(tex);
+        std::erase_if(m_retired_textures, [this](const RetiredTexture& item) {
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
             }
-        }
-        m_pending_textures[slot].clear();
+            if (item.tex != nullptr && IsTextureBoundInAnyPool(item.tex)) {
+                return false;
+            }
+            if (item.tex != nullptr) {
+                m_engine->destroy(item.tex);
+            }
+            return true;
+        });
     }
 
-    void FlushAllDeferredDestroys() {
-        for (size_t s = 0; s < kFrameRingSize; ++s) {
-            FlushDeferredSlot(s);
+    void ForceFlushAllRetired() {
+        if (m_engine == nullptr) {
+            return;
         }
+        for (RetiredGeometry& item : m_retired_geometries) {
+            if (item.geom != nullptr) {
+                if (item.geom->vb != nullptr) m_engine->destroy(item.geom->vb);
+                if (item.geom->ib != nullptr) m_engine->destroy(item.geom->ib);
+                delete item.geom;
+            }
+        }
+        m_retired_geometries.clear();
+
+        for (RetiredTexture& item : m_retired_textures) {
+            if (item.tex != nullptr) {
+                m_engine->destroy(item.tex);
+            }
+        }
+        m_retired_textures.clear();
     }
 
     bool EnsureSolidPool(size_t slot, size_t count) {
@@ -818,7 +902,7 @@ private:
             if (mi == nullptr) {
                 return false;
             }
-            pool.push_back(mi);
+            pool.push_back(TexturedMiSlot{mi, nullptr});
         }
         return true;
     }
@@ -841,17 +925,16 @@ private:
     int m_in_scene_slot = -1;
 
     std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_solid_mi_pools;
-    std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_textured_mi_pools;
+    std::array<std::vector<TexturedMiSlot>, kFrameRingSize> m_textured_mi_pools;
 
     std::vector<DrawCommand> m_draw_commands;
     std::unordered_set<CompiledGeometry*> m_live_geometries;
-    std::unordered_set<CompiledGeometry*> m_gpu_geometries;
     std::unordered_set<filament::Texture*> m_live_textures;
-    std::unordered_set<filament::Texture*> m_gpu_textures;
 
     size_t m_frame_slot = 0;
-    std::array<std::vector<CompiledGeometry*>, kFrameRingSize> m_pending_geometries;
-    std::array<std::vector<filament::Texture*>, kFrameRingSize> m_pending_textures;
+    uint64_t m_frame_counter = 0;
+    std::vector<RetiredGeometry> m_retired_geometries;
+    std::vector<RetiredTexture> m_retired_textures;
 
     bool m_scissor_enabled = false;
     Rml::Rectanglei m_scissor_region{};
@@ -902,7 +985,6 @@ public:
             return;
         }
 
-        // Advance 3-frame ring FIRST so buffers released inside ctx->Update() stay alive 3 full frames.
         m_renderer->BeginFrame();
         ctx->Update();
         ctx->Render();
