@@ -1,0 +1,125 @@
+material {
+    name : rml_effect,
+    parameters : [
+        {
+            type : sampler2d,
+            name : sourceTex
+        },
+        {
+            type : sampler2d,
+            name : maskTex
+        },
+        {
+            type : float4,
+            name : rect
+        },
+        {
+            type : float4,
+            name : uvRect
+        },
+        {
+            type : float4,
+            name : params0
+        },
+        {
+            type : float4,
+            name : blurDir
+        },
+        {
+            type : float4,
+            name : uvClamp
+        },
+        {
+            type : float4,
+            name : colorTint
+        },
+        {
+            type : mat4,
+            name : colorMatrix
+        },
+        {
+            type : float4,
+            name : colorOffset
+        }
+    ],
+    requires : [
+        uv0
+    ],
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    depthCulling : false,
+    culling : none,
+    flipUV : false
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec2 pos = materialParams.rect.xy + material.worldPosition.xy * materialParams.rect.zw;
+        material.worldPosition = vec4(pos, 0.0, 1.0);
+    }
+}
+
+fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 lo = c / 12.92;
+        vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+        return mix(lo, hi, step(vec3(0.04045), c));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = materialParams.uvRect.xy + getUV0() * materialParams.uvRect.zw;
+        float mode = materialParams.params0.x;
+        vec4 outColor = vec4(0.0);
+
+        if (mode < 0.5) {
+            // Mode 0: Copy / Color Matrix / Opacity
+            vec4 src = texture(materialParams_sourceTex, uv);
+            float a = clamp(src.a, 0.0, 1.0);
+            vec3 straight = a > 0.0001 ? clamp(src.rgb / a, 0.0, 1.0) : vec3(0.0);
+            vec4 transformed = materialParams.colorMatrix * vec4(straight, a) + materialParams.colorOffset;
+            float outA = clamp(transformed.a * materialParams.colorTint.a, 0.0, 1.0);
+            vec3 outRgb = clamp(transformed.rgb, 0.0, 1.0) * outA;
+            outColor = vec4(outRgb, outA);
+        } else if (mode < 1.5) {
+            // Mode 1: Separable 1D Gaussian Blur (21 taps, sigma-adaptive step)
+            float sigma = max(materialParams.params0.z, 0.001);
+            float stepPx = max(materialParams.params0.w, 1.0);
+            vec2 stepUv = materialParams.blurDir.xy * stepPx;
+            float invTwoSigmaSq = 1.0 / (2.0 * sigma * sigma);
+
+            vec4 sum = texture(materialParams_sourceTex, clamp(uv, materialParams.uvClamp.xy, materialParams.uvClamp.zw));
+            float weightSum = 1.0;
+
+            for (int i = 1; i <= 10; ++i) {
+                float dist = float(i) * stepPx;
+                float w = exp(-(dist * dist) * invTwoSigmaSq);
+                vec2 off = stepUv * float(i);
+                vec2 uvP = clamp(uv + off, materialParams.uvClamp.xy, materialParams.uvClamp.zw);
+                vec2 uvN = clamp(uv - off, materialParams.uvClamp.xy, materialParams.uvClamp.zw);
+                sum += (texture(materialParams_sourceTex, uvP) + texture(materialParams_sourceTex, uvN)) * w;
+                weightSum += 2.0 * w;
+            }
+            outColor = sum / weightSum;
+        } else if (mode < 2.5) {
+            // Mode 2: Mask Composite (source * mask.a)
+            vec4 src = texture(materialParams_sourceTex, uv);
+            vec4 msk = texture(materialParams_maskTex, uv);
+            outColor = src * clamp(msk.a, 0.0, 1.0);
+        } else {
+            // Mode 3: Drop-Shadow Tint
+            vec4 src = texture(materialParams_sourceTex, uv);
+            float a = clamp(src.a * materialParams.colorTint.a, 0.0, 1.0);
+            outColor = vec4(materialParams.colorTint.rgb * a, a);
+        }
+
+        float finalA = clamp(outColor.a, 0.0, 1.0);
+        if (materialParams.params0.y > 0.5) {
+            vec3 straight = finalA > 0.0001 ? clamp(outColor.rgb / finalA, 0.0, 1.0) : vec3(0.0);
+            material.baseColor = vec4(srgbToLinear(straight) * finalA, finalA);
+        } else {
+            material.baseColor = vec4(clamp(outColor.rgb, 0.0, 1.0), finalA);
+        }
+    }
+}
