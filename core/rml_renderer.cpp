@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
@@ -53,16 +54,12 @@ static_assert(offsetof(Rml::Vertex, colour) == 8, "Unexpected Rml::Vertex::colou
 static_assert(offsetof(Rml::Vertex, tex_coord) == 12, "Unexpected Rml::Vertex::tex_coord offset");
 static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type");
 
-constexpr const char* kRmlUiMaterialPath       = "materials/rml_ui.filamat";
-constexpr const char* kRmlEffectMaterialPath   = "materials/rml_effect.filamat";
-constexpr const char* kRmlGradientMaterialPath = "materials/rml_gradient.filamat";
-
 constexpr uint32_t kMaxTextureDim          = 8192;
 constexpr uint32_t kGradientLutWidth       = 256;
 constexpr size_t kMaxBlendOrder            = 32767;
 constexpr size_t kFrameRingSize            = 3;
 constexpr uint64_t kResourceRetireFrames   = 5;
-constexpr size_t kMaxFullResLayerTargets   = 12;
+constexpr size_t kMaxFullResLayerTargets   = 16;
 constexpr size_t kMaxHalfResLayerTargets   = 4;
 constexpr uint32_t kIdleLayerReclaimFrames = 180;
 
@@ -70,11 +67,13 @@ void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
 }
 
-std::vector<uint8_t> ReadSdlAssetBytes(const char* path) {
+std::vector<uint8_t> ReadSdlAssetBytes(const char* path, bool log_missing = true) {
     SDL_IOStream* io = SDL_IOFromFile(path, "rb");
     if (io == nullptr) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "RmlFilament: failed to open '%s': %s", path, SDL_GetError());
+        if (log_missing) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to open '%s': %s", path, SDL_GetError());
+        }
         SDL_ClearError();
         return {};
     }
@@ -176,10 +175,9 @@ void BakeGradientLut(
         return;
     }
 
+    // RmlUi 6.3 always normalizes ColorStop::position.number to [0..1] before CompileShader().
     auto stop_pos = [](const Rml::ColorStop& s) -> float {
-        return s.position.unit == Rml::Unit::PERCENT
-            ? (s.position.number * 0.01f)
-            : s.position.number;
+        return s.position.number;
     };
 
     auto to_byte = [](float v) -> Rml::byte {
@@ -376,7 +374,10 @@ public:
             return false;
         }
 
-        m_material = LoadMaterialAsset(kRmlUiMaterialPath);
+        m_material = LoadFirstMaterialAsset({
+            "materials/rml_ui.filamat",
+            "materials/Rml_ui.filamat"
+        });
         if (m_material == nullptr) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: failed to build rml_ui material.");
@@ -384,9 +385,15 @@ public:
             return false;
         }
 
-        m_effect_material   = LoadMaterialAsset(kRmlEffectMaterialPath);
-        m_gradient_material = LoadMaterialAsset(kRmlGradientMaterialPath);
-        m_clear_skybox      = filament::Skybox::Builder()
+        m_effect_material = LoadFirstMaterialAsset({
+            "materials/rml_effect.filamat",
+            "materials/Rml_effect.filamat"
+        });
+        m_gradient_material = LoadFirstMaterialAsset({
+            "materials/rml_gradient.filamat",
+            "materials/Rml_gradient.filamat"
+        });
+        m_clear_skybox = filament::Skybox::Builder()
             .color({0.0f, 0.0f, 0.0f, 0.0f})
             .build(*m_engine);
 
@@ -1820,14 +1827,16 @@ private:
         ReleaseTargetRef(content_idx);
     }
 
-    filament::Material* LoadMaterialAsset(const char* path) {
-        const std::vector<uint8_t> bytes = ReadSdlAssetBytes(path);
-        if (bytes.empty()) {
-            return nullptr;
+    filament::Material* LoadFirstMaterialAsset(std::initializer_list<const char*> paths) {
+        for (const char* path : paths) {
+            const std::vector<uint8_t> bytes = ReadSdlAssetBytes(path, false);
+            if (!bytes.empty()) {
+                return filament::Material::Builder()
+                    .package(bytes.data(), bytes.size())
+                    .build(*m_engine);
+            }
         }
-        return filament::Material::Builder()
-            .package(bytes.data(), bytes.size())
-            .build(*m_engine);
+        return nullptr;
     }
 
     bool CreateUnitQuad() {
