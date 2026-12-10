@@ -71,21 +71,14 @@ constexpr float kMultilineRight  = 2.45f;
 constexpr float kExtraGap        = 1.5f;
 constexpr float kGeometryEpsilon = 0.5f;
 
-// Expand #input-bar up to 8 visible lines before internal scrolling begins.
 constexpr int kMaxInputVisibleRows = 8;
-
-// Breathing gap between soft keyboard and #input-bar.
 constexpr float kKeyboardBreathingGapDp = 10.0f;
-
-// Long-press to edit threshold (600-700ms range).
 constexpr Uint64 kLongPressDurationMs = 650;
 
-// Sent bubble auto-collapse (>8 lines) & double-tap toggle thresholds.
 constexpr int kBubbleCollapseLineLimit   = 8;
 constexpr Uint64 kDoubleTapMaxIntervalMs = 340;
 constexpr float kDoubleTapMaxDistanceDp  = 36.0f;
 
-// Bottom-edge overscroll navigation (deliberate pull up past bottom -> New Chat).
 constexpr float kOverscrollBottomSlopDp     = 6.0f;
 constexpr float kOverscrollActivateDragDp   = 18.0f;
 constexpr float kOverscrollTriggerDp        = 148.0f;
@@ -93,7 +86,6 @@ constexpr float kOverscrollMaxShiftDp       = 64.0f;
 constexpr float kOverscrollVerticalRatio    = 1.35f;
 constexpr float kOverscrollSpringSnappiness = 20.0f;
 
-// Gemini-style silky fluid scroll physics constants.
 constexpr size_t kVelocitySampleCapacity   = 16;
 constexpr double kVelocityWindowSec        = 0.115;
 constexpr double kFlingStationaryCutoffSec = 0.070;
@@ -161,18 +153,14 @@ struct InputState {
     float last_textarea_height = -1.0f;
     float last_bar_height = -1.0f;
 
-    // Viewport-anchored layout cache (keeps #chat-area top fixed).
     float last_bar_bottom = -1.0f;
     float last_chat_top = -1.0f;
     float last_chat_bottom = -1.0f;
     float last_chat_height = -1.0f;
 
-    // Live Android inset values supplied by core/keyboard.cpp.
     float status_bar_top = 0.0f;
     float display_ime_bottom = 0.0f;
 
-    // Isolated mobile touch state for #input-scroll, #chat-area,
-    // #send-button, #wing-hit, and non-dismissing guard areas.
     TouchTarget touch_target = TouchTarget::None;
     bool touch_active = false;
     bool is_scrolling = false;
@@ -190,12 +178,10 @@ struct InputState {
     std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
     size_t velocity_sample_count = 0;
 
-    // Carried momentum for consecutive fast-flick chaining.
     TouchTarget carried_target = TouchTarget::None;
     float carried_velocity = 0.0f;
     Uint64 carried_time_ms = 0;
 
-    // Bottom-edge overscroll navigation state (pull up past bottom -> New Chat).
     bool overscroll_armed = false;
     bool overscroll_active = false;
     float overscroll_start_y = 0.0f;
@@ -203,25 +189,21 @@ struct InputState {
     float overscroll_visual_px = 0.0f;
     bool overscroll_rebounding = false;
 
-    // Double-tap tracker for expanding/collapsing >8-line bubbles.
     Rml::Element* last_tap_bubble = nullptr;
     Uint64 last_tap_ms = 0;
     float last_tap_x = 0.0f;
     float last_tap_y = 0.0f;
 
-    // Long-press detection state for chat bubbles (active only when expanded).
     bool long_press_pending = false;
     bool long_press_triggered = false;
     Uint64 long_press_start_ms = 0;
     Rml::Element* long_press_bubble = nullptr;
 
-    // Active edit session backup (restored if user clears input bar).
     bool edit_active = false;
     bool entering_edit = false;
     float edit_saved_scroll_top = 0.0f;
     std::vector<Rml::String> edit_backup_texts;
 
-    // VSync-locked high-res smooth momentum & ease-to-bottom animation state.
     ScrollAnimMode anim_mode = ScrollAnimMode::None;
     TouchTarget anim_target = TouchTarget::None;
     bool anim_goal_is_bottom = false;
@@ -386,6 +368,13 @@ void DismissKeyboard(InputState& state) {
     if (state.input != nullptr) {
         state.input->Blur();
     }
+}
+
+void InvalidateViewportLayoutCache(InputState& state) {
+    state.last_bar_bottom  = -1.0f;
+    state.last_chat_top    = -1.0f;
+    state.last_chat_bottom = -1.0f;
+    state.last_chat_height = -1.0f;
 }
 
 // -----------------------------------------------------------------------------
@@ -786,7 +775,8 @@ void SyncViewportAndChatLayout(InputState& state, bool from_ime_step) {
     const float chat_bottom = bar_bottom + bar_height + bar_to_chat_gap;
     const float chat_height = std::max(1.0f, viewport_height - chat_top - chat_bottom);
 
-    if (std::fabs(bar_bottom - state.last_bar_bottom) > kGeometryEpsilon) {
+    const bool bar_bottom_changed = std::fabs(bar_bottom - state.last_bar_bottom) > kGeometryEpsilon;
+    if (bar_bottom_changed) {
         if (ime_active) {
             state.bar->SetProperty("bottom", Pixels(bar_bottom));
         } else {
@@ -799,7 +789,7 @@ void SyncViewportAndChatLayout(InputState& state, bool from_ime_step) {
     const bool bottom_changed = std::fabs(chat_bottom - state.last_chat_bottom) > kGeometryEpsilon;
     const bool height_changed = std::fabs(chat_height - state.last_chat_height) > kGeometryEpsilon;
 
-    if (!top_changed && !bottom_changed && !height_changed) {
+    if (!bar_bottom_changed && !top_changed && !bottom_changed && !height_changed) {
         return;
     }
 
@@ -897,6 +887,7 @@ void SyncInsetsFromKeyboard(InputState& state) {
     }
 
     if (ime_moved ||
+        state.last_bar_bottom < 0.0f ||
         state.last_chat_top < 0.0f ||
         (state.status_bar_top > kGeometryEpsilon && !scroll_busy)) {
         SyncViewportAndChatLayout(state, ime_moved);
@@ -1552,6 +1543,10 @@ void ToggleBarExpanded(InputState& state) {
 
     if (expand) {
         state.input->Focus();
+        if (KeyboardService* kb = GetKeyboardService();
+            kb != nullptr && kb->refresh_insets != nullptr) {
+            kb->refresh_insets();
+        }
     } else {
         CancelPendingLongPress(state);
         DismissKeyboard(state);
@@ -1682,6 +1677,11 @@ void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
     state.input->Focus();
     const int end_pos = static_cast<int>(selected_text.size());
     state.input->SetSelectionRange(end_pos, end_pos);
+
+    if (KeyboardService* kb = GetKeyboardService();
+        kb != nullptr && kb->refresh_insets != nullptr) {
+        kb->refresh_insets();
+    }
 
     SyncScroll(state, false, true);
 
@@ -2112,6 +2112,17 @@ public:
     bool onEvent(const SDL_Event& event) override {
         InputState& state = State();
 
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+            event.type == SDL_EVENT_WINDOW_SHOWN ||
+            event.type == SDL_EVENT_WINDOW_RESTORED ||
+            event.type == SDL_EVENT_WILL_ENTER_FOREGROUND ||
+            event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            state.app_in_background = false;
+            state.last_frame_perf = 0;
+            InvalidateViewportLayoutCache(state);
+            return false;
+        }
+
         if (event.type == SDL_EVENT_FINGER_CANCELED) {
             if (state.touch_active &&
                 event.tfinger.touchID == state.touch_id &&
@@ -2129,6 +2140,12 @@ public:
             event.type != SDL_EVENT_FINGER_MOTION &&
             event.type != SDL_EVENT_FINGER_UP) {
             return false;
+        }
+
+        if (event.type == SDL_EVENT_FINGER_DOWN && state.app_in_background) {
+            state.app_in_background = false;
+            state.last_frame_perf = 0;
+            InvalidateViewportLayoutCache(state);
         }
 
         if (IsOverlayActive(state)) {
@@ -2533,6 +2550,11 @@ public:
                         state.input->Focus();
                     }
                     ClearTextSelection(state);
+
+                    if (KeyboardService* kb = GetKeyboardService();
+                        kb != nullptr && kb->refresh_insets != nullptr) {
+                        kb->refresh_insets();
+                    }
                 }
             } else {
                 ResetLastBubbleTap(state);
@@ -2570,16 +2592,13 @@ public:
             return;
         }
 
-        // 0. Flush deferred textarea change safely outside RmlUi's input event stack
         if (state.input_sync_pending) {
             state.input_sync_pending = false;
             UpdateInput(state);
         }
 
-        // 1. Live Android insets & IME glide from core/keyboard.cpp
         SyncInsetsFromKeyboard(state);
 
-        // 2. Long-press edit check on user bubbles
         if (state.long_press_pending) {
             if (IsOverlayActive(state) ||
                 !state.touch_active ||
@@ -2599,7 +2618,6 @@ public:
             }
         }
 
-        // 3. Overscroll rubber-band spring return
         if (state.overscroll_rebounding && state.chat) {
             const float decay = std::exp(-kOverscrollSpringSnappiness * static_cast<float>(dt));
             const float next_visual = state.overscroll_visual_px * decay;
@@ -2610,7 +2628,6 @@ public:
             }
         }
 
-        // 4. Silky momentum & ease-to-target scrolling
         if (state.anim_mode == ScrollAnimMode::None) {
             return;
         }
@@ -2690,6 +2707,7 @@ public:
     void onResize(int /*w*/, int /*h*/, float /*dpi*/) override {
         InputState& state = State();
         if (state.document && state.document->IsVisible() && state.chat) {
+            InvalidateViewportLayoutCache(state);
             state.document->UpdateDocument();
             SyncInsetsFromKeyboard(state);
             SyncViewportAndChatLayout(state, false);
@@ -2711,6 +2729,11 @@ public:
             ResetTouchScroll(state);
         } else {
             state.last_frame_perf = 0;
+            InvalidateViewportLayoutCache(state);
+            if (state.document && state.document->IsVisible()) {
+                SyncInsetsFromKeyboard(state);
+                SyncViewportAndChatLayout(state, false);
+            }
         }
     }
 
