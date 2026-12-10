@@ -103,10 +103,14 @@ fragment {
             }
             outColor = sum / weightSum;
         } else if (mode < 2.5) {
-            // Mode 2: Mask Composite (source * mask.a)
+            // Mode 2: Mask / Clip-Mask Composite (params0.z > 0.5 inverts mask alpha)
             vec4 src = texture(materialParams_sourceTex, uv);
             vec4 msk = texture(materialParams_maskTex, uv);
-            outColor = src * clamp(msk.a, 0.0, 1.0);
+            float maskA = clamp(msk.a, 0.0, 1.0);
+            if (materialParams.params0.z > 0.5) {
+                maskA = 1.0 - maskA;
+            }
+            outColor = src * maskA;
         } else {
             // Mode 3: Drop-Shadow Tint
             vec4 src = texture(materialParams_sourceTex, uv);
