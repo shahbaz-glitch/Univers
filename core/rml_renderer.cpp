@@ -2,8 +2,10 @@
 
 #include <RmlUi/Core/Context.h>
 #include <RmlUi/Core/Core.h>
+#include <RmlUi/Core/Dictionary.h>
 #include <RmlUi/Core/FileInterface.h>
 #include <RmlUi/Core/RenderInterface.h>
+#include <RmlUi/Core/Variant.h>
 
 #include <filament/Box.h>
 #include <filament/Camera.h>
@@ -12,6 +14,7 @@
 #include <filament/IndexBuffer.h>
 #include <filament/Material.h>
 #include <filament/MaterialInstance.h>
+#include <filament/RenderTarget.h>
 #include <filament/RenderableManager.h>
 #include <filament/Renderer.h>
 #include <filament/Scene.h>
@@ -35,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -52,12 +56,15 @@ static_assert(offsetof(Rml::Vertex, colour) == 8, "Unexpected Rml::Vertex::colou
 static_assert(offsetof(Rml::Vertex, tex_coord) == 12, "Unexpected Rml::Vertex::tex_coord offset");
 static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type");
 
-constexpr const char* kRmlMaterialAssetPath = "materials/rml_ui.filamat";
-constexpr uint32_t kMaxTextureDim = 8192;
-constexpr size_t kMaxBlendOrder = 32767;
-constexpr size_t kFrameRingSize = 3;
+constexpr const char* kRmlUiMaterialPath     = "materials/rml_ui.filamat";
+constexpr const char* kRmlClearMaterialPath  = "materials/rml_clear.filamat";
+constexpr const char* kRmlEffectMaterialPath = "materials/rml_effect.filamat";
+
+constexpr uint32_t kMaxTextureDim     = 8192;
+constexpr size_t kMaxBlendOrder       = 32767;
+constexpr size_t kFrameRingSize       = 3;
 constexpr uint64_t kResourceRetireFrames = 5;
-constexpr size_t kLowMemoryPoolFloor = 16;
+constexpr size_t kLowMemoryPoolFloor  = 16;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -128,6 +135,20 @@ filament::math::mat4f ToFilamentMat4(const Rml::Matrix4f* transform) {
     );
 }
 
+// Builds a column-major Filament mat4f from 4 human-readable rows.
+filament::math::mat4f MakeRowMajorMat4(
+    const filament::math::float4& r0,
+    const filament::math::float4& r1,
+    const filament::math::float4& r2,
+    const filament::math::float4& r3) {
+    return filament::math::mat4f(
+        filament::math::float4(r0.x, r1.x, r2.x, r3.x),
+        filament::math::float4(r0.y, r1.y, r2.y, r3.y),
+        filament::math::float4(r0.z, r1.z, r2.z, r3.z),
+        filament::math::float4(r0.w, r1.w, r2.w, r3.w)
+    );
+}
+
 class FilamentRmlRenderInterface final : public Rml::RenderInterface {
 public:
     struct CompiledGeometry {
@@ -136,11 +157,50 @@ public:
         uint32_t index_count = 0;
     };
 
+    enum class FilterKind {
+        Blur,
+        DropShadow,
+        MaskImage,
+        ColorFilter
+    };
+
+    struct CompiledFilter {
+        FilterKind kind = FilterKind::ColorFilter;
+        float sigma = 0.0f;
+        Rml::Vector2f offset{0.0f, 0.0f};
+        filament::math::float4 color_tint{1.0f, 1.0f, 1.0f, 1.0f};
+        filament::math::mat4f color_matrix{};
+        filament::math::float4 color_offset{0.0f, 0.0f, 0.0f, 0.0f};
+        filament::Texture* mask_texture = nullptr;
+    };
+
+    enum class DrawKind {
+        Clear,
+        UiGeometry,
+        EffectQuad
+    };
+
     struct DrawCommand {
+        DrawKind kind = DrawKind::UiGeometry;
+
+        // UiGeometry fields
         CompiledGeometry* geometry = nullptr;
         filament::Texture* texture = nullptr;
-        filament::math::mat4f transform;
+        filament::math::mat4f transform{};
         Rml::Vector2f translation{0.0f, 0.0f};
+
+        // Clear / EffectQuad fields
+        filament::Texture* mask_texture = nullptr;
+        filament::math::float4 rect{0.0f, 0.0f, 0.0f, 0.0f};
+        filament::math::float4 uv_rect{0.0f, 1.0f, 1.0f, -1.0f};
+        filament::math::float4 params0{0.0f, 0.0f, 0.0f, 1.0f};
+        filament::math::float4 blur_dir{0.0f, 0.0f, 0.0f, 0.0f};
+        filament::math::float4 uv_clamp{0.0f, 0.0f, 1.0f, 1.0f};
+        filament::math::float4 color_tint{1.0f, 1.0f, 1.0f, 1.0f};
+        filament::math::mat4f color_matrix{};
+        filament::math::float4 color_offset{0.0f, 0.0f, 0.0f, 0.0f};
+
+        // Shared scissor
         bool scissor_enabled = false;
         Rml::Rectanglei scissor_region{};
     };
@@ -150,6 +210,36 @@ public:
         filament::Texture* bound_texture = nullptr;
     };
 
+    struct EffectMiSlot {
+        filament::MaterialInstance* mi = nullptr;
+        filament::Texture* bound_source = nullptr;
+        filament::Texture* bound_mask = nullptr;
+    };
+
+    struct LayerTarget {
+        filament::Texture* texture = nullptr;
+        filament::RenderTarget* render_target = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+
+    struct OffscreenPassNode {
+        filament::Scene* scene = nullptr;
+        filament::View* view = nullptr;
+        filament::Camera* camera = nullptr;
+        utils::Entity camera_entity{};
+        utils::Entity renderable{};
+        bool renderable_built = false;
+        bool in_scene = false;
+    };
+
+    struct LayerRecord {
+        Rml::LayerHandle handle = 0;
+        LayerTarget* target = nullptr;
+        std::vector<DrawCommand> pending_draws;
+        bool flushed_once = false;
+    };
+
     struct RetiredGeometry {
         CompiledGeometry* geom = nullptr;
         uint64_t destroy_after_frame = 0;
@@ -157,6 +247,12 @@ public:
 
     struct RetiredTexture {
         filament::Texture* tex = nullptr;
+        uint64_t destroy_after_frame = 0;
+    };
+
+    struct RetiredRenderTarget {
+        filament::RenderTarget* rt = nullptr;
+        filament::Texture* attached_tex = nullptr;
         uint64_t destroy_after_frame = 0;
     };
 
@@ -177,14 +273,7 @@ public:
             return false;
         }
 
-        const std::vector<uint8_t> mat_bytes = ReadSdlAssetBytes(kRmlMaterialAssetPath);
-        if (mat_bytes.empty()) {
-            return false;
-        }
-
-        m_material = filament::Material::Builder()
-            .package(mat_bytes.data(), mat_bytes.size())
-            .build(*m_engine);
+        m_material = LoadMaterialAsset(kRmlUiMaterialPath);
         if (m_material == nullptr) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: failed to build rml_ui material.");
@@ -192,10 +281,26 @@ public:
             return false;
         }
 
+        // Optional offscreen layer materials (graceful fallback if not yet bundled)
+        m_clear_material  = LoadMaterialAsset(kRmlClearMaterialPath);
+        m_effect_material = LoadMaterialAsset(kRmlEffectMaterialPath);
+        m_layers_supported = (m_clear_material != nullptr && m_effect_material != nullptr);
+        if (!m_layers_supported) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_clear/rml_effect .filamat missing; offscreen layers disabled.");
+        }
+
         m_white_texture = CreateTextureFromRGBA(kWhitePixel, 1, 1);
         if (m_white_texture == nullptr) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: failed to create 1x1 white texture.");
+            Shutdown();
+            return false;
+        }
+
+        if (!CreateUnitQuad()) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to create unit quad geometry.");
             Shutdown();
             return false;
         }
@@ -216,6 +321,7 @@ public:
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             m_ui_renderables[s] = utils::EntityManager::get().create();
             m_renderable_built[s] = false;
+            m_active_pass_count[s] = 0;
             if (m_ui_renderables[s].isNull()) {
                 entities_ok = false;
             }
@@ -258,26 +364,25 @@ public:
         DetachActiveRenderableFromScene();
         m_engine->flushAndWait();
 
-        // 1. Destroy all Renderables first
+        // 1. Destroy all UI & offscreen pass renderables first
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             DestroyRenderableSlot(s);
+            DestroyOffscreenPassNodes(s);
         }
 
         // 2. Destroy all MaterialInstances BEFORE destroying any Texture
-        for (size_t s = 0; s < kFrameRingSize; ++s) {
-            for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
-                if (mi != nullptr) m_engine->destroy(mi);
-            }
-            m_solid_mi_pools[s].clear();
+        DestroyAllMaterialInstancePools();
 
-            for (TexturedMiSlot& entry : m_textured_mi_pools[s]) {
-                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
-            }
-            m_textured_mi_pools[s].clear();
-        }
+        // 3. Destroy pooled offscreen RenderTargets & Layer Textures
+        DestroyAllLayerTargets();
 
-        // 3. Flush all retired geometries & textures
+        // 4. Flush all retired RenderTargets, Geometries, and Textures
         ForceFlushAllRetired();
+
+        for (CompiledFilter* filter : m_live_filters) {
+            delete filter;
+        }
+        m_live_filters.clear();
 
         for (CompiledGeometry* geom : m_live_geometries) {
             if (geom != nullptr) {
@@ -295,11 +400,29 @@ public:
         }
         m_live_textures.clear();
 
+        if (m_unit_quad.vb != nullptr) {
+            m_engine->destroy(m_unit_quad.vb);
+            m_unit_quad.vb = nullptr;
+        }
+        if (m_unit_quad.ib != nullptr) {
+            m_engine->destroy(m_unit_quad.ib);
+            m_unit_quad.ib = nullptr;
+        }
+        m_unit_quad.index_count = 0;
+
         if (m_white_texture != nullptr) {
             m_engine->destroy(m_white_texture);
             m_white_texture = nullptr;
         }
 
+        if (m_effect_material != nullptr) {
+            m_engine->destroy(m_effect_material);
+            m_effect_material = nullptr;
+        }
+        if (m_clear_material != nullptr) {
+            m_engine->destroy(m_clear_material);
+            m_clear_material = nullptr;
+        }
         if (m_material != nullptr) {
             m_engine->destroy(m_material);
             m_material = nullptr;
@@ -336,7 +459,10 @@ public:
             m_ui_scene = nullptr;
         }
 
-        m_draw_commands.clear();
+        m_main_draws.clear();
+        m_layer_records.clear();
+        m_layer_stack.clear();
+        m_layers_supported = false;
         m_engine = nullptr;
     }
 
@@ -350,36 +476,36 @@ public:
 
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             DestroyRenderableSlot(s);
-            RetireStaleTexturedMaterialInstances(s);
+            DestroyOffscreenPassNodes(s);
         }
 
-        for (size_t s = 0; s < kFrameRingSize; ++s) {
-            auto& solid = m_solid_mi_pools[s];
-            while (solid.size() > kLowMemoryPoolFloor) {
-                filament::MaterialInstance* mi = solid.back();
-                solid.pop_back();
-                if (mi != nullptr) m_engine->destroy(mi);
-            }
-            solid.shrink_to_fit();
-
-            auto& textured = m_textured_mi_pools[s];
-            while (textured.size() > kLowMemoryPoolFloor) {
-                filament::MaterialInstance* mi = textured.back().mi;
-                textured.pop_back();
-                if (mi != nullptr) m_engine->destroy(mi);
-            }
-            textured.shrink_to_fit();
-        }
-
+        DestroyAllMaterialInstancePools();
+        DestroyAllLayerTargets();
         ForceFlushAllRetired();
 
-        m_draw_commands.clear();
-        m_draw_commands.shrink_to_fit();
+        m_main_draws.clear();
+        m_main_draws.shrink_to_fit();
     }
 
     void Resize(int width, int height) {
-        m_width = std::max(1, width);
-        m_height = std::max(1, height);
+        const int new_w = std::max(1, width);
+        const int new_h = std::max(1, height);
+        const bool size_changed = (new_w != m_width || new_h != m_height);
+
+        m_width = new_w;
+        m_height = new_h;
+
+        if (size_changed && m_engine != nullptr && !m_layer_textures.empty()) {
+            // Safely release old-resolution layer RenderTargets & effect MIs before recreating
+            DetachActiveRenderableFromScene();
+            m_engine->flushAndWait();
+            for (size_t s = 0; s < kFrameRingSize; ++s) {
+                DestroyRenderableSlot(s);
+                ClearOffscreenPassRenderables(s);
+                DestroyEffectAndClearPools(s);
+            }
+            DestroyAllLayerTargets();
+        }
 
         if (m_ui_view != nullptr) {
             m_ui_view->setViewport({
@@ -395,6 +521,7 @@ public:
         }
     }
 
+    // Must run strictly BEFORE filament::Renderer::beginFrame().
     void PrepareFrame(Rml::Context* ctx) {
         if (m_engine == nullptr || ctx == nullptr) {
             return;
@@ -408,11 +535,30 @@ public:
             m_rendered_since_prep = false;
         }
 
+        // 1. Recycle this frame slot's Renderables first
         DestroyRenderableSlot(m_frame_slot);
-        RetireStaleTexturedMaterialInstances(m_frame_slot);
+        ClearOffscreenPassRenderables(m_frame_slot);
+
+        // 2. Retire any MaterialInstance in this slot still pointing at a released texture
+        RetireStaleMaterialInstances(m_frame_slot);
+
+        // 3. Destroy retired RenderTargets, Geometries, and Textures only when GPU-safe
         FlushReadyRetiredResources();
 
-        m_draw_commands.clear();
+        // Reset per-frame recording state
+        m_main_draws.clear();
+        m_layer_records.clear();
+        m_layer_stack.clear();
+        m_layer_stack.push_back(0); // Layer 0 = main UI screen
+        m_next_layer_handle = 1;
+
+        m_layer_used_in_slot = 0;
+        m_solid_used_in_slot = 0;
+        m_textured_used_in_slot = 0;
+        m_effect_used_in_slot = 0;
+        m_clear_used_in_slot = 0;
+        m_active_pass_count[m_frame_slot] = 0;
+
         m_scissor_enabled = false;
         m_scissor_region = {};
         m_current_transform = filament::math::mat4f();
@@ -420,18 +566,36 @@ public:
         ctx->Update();
         ctx->Render();
 
-        BuildFrameRenderable();
+        BuildMainRenderable();
+
+        if (m_renderable_built[m_frame_slot] || m_active_pass_count[m_frame_slot] > 0) {
+            m_in_scene_slot = static_cast<int>(m_frame_slot);
+        }
     }
 
+    // Must ONLY submit renderer->render(view) calls — zero mutations inside beginFrame().
     void Render(filament::Renderer* renderer) {
         m_rendered_since_prep = true;
-        if (renderer != nullptr && m_ui_view != nullptr && m_in_scene_slot >= 0) {
+        if (renderer == nullptr || m_in_scene_slot < 0) {
+            return;
+        }
+
+        const size_t slot = static_cast<size_t>(m_in_scene_slot);
+        const size_t pass_count = m_active_pass_count[slot];
+        for (size_t i = 0; i < pass_count; ++i) {
+            OffscreenPassNode& node = m_pass_nodes[slot][i];
+            if (node.view != nullptr && node.in_scene) {
+                renderer->render(node.view);
+            }
+        }
+
+        if (m_ui_view != nullptr && m_renderable_built[slot]) {
             renderer->render(m_ui_view);
         }
     }
 
     // -------------------------------------------------------------------------
-    // Rml::RenderInterface Implementation (RmlUi 6.3)
+    // Rml::RenderInterface — Core Geometry, Textures, Scissor & Transform
     // -------------------------------------------------------------------------
 
     Rml::CompiledGeometryHandle CompileGeometry(
@@ -544,13 +708,20 @@ public:
         }
 
         DrawCommand cmd{};
+        cmd.kind = DrawKind::UiGeometry;
         cmd.geometry = geom;
         cmd.texture = tex;
         cmd.transform = m_current_transform;
         cmd.translation = translation;
         cmd.scissor_enabled = m_scissor_enabled;
         cmd.scissor_region = m_scissor_region;
-        m_draw_commands.push_back(cmd);
+
+        const Rml::LayerHandle active_layer = CurrentLayerHandle();
+        if (active_layer == 0) {
+            m_main_draws.push_back(cmd);
+        } else if (LayerRecord* rec = FindLayerRecord(active_layer)) {
+            rec->pending_draws.push_back(cmd);
+        }
     }
 
     void ReleaseGeometry(Rml::CompiledGeometryHandle geometry) override {
@@ -670,30 +841,918 @@ public:
         m_current_transform = ToFilamentMat4(transform);
     }
 
-private:
-    static constexpr uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Full Offscreen Layers, Blur, Mask & Filters
+    // -------------------------------------------------------------------------
 
-    void BuildFrameRenderable() {
-        if (m_engine == nullptr || m_material == nullptr || m_draw_commands.empty()) {
+    Rml::LayerHandle PushLayer() override {
+        if (!m_layers_supported || m_engine == nullptr) {
+            return 0;
+        }
+
+        LayerTarget* target = AcquireLayerTarget();
+        if (target == nullptr) {
+            return 0;
+        }
+
+        const Rml::LayerHandle handle = m_next_layer_handle++;
+        LayerRecord rec{};
+        rec.handle = handle;
+        rec.target = target;
+        rec.flushed_once = false;
+        m_layer_records.push_back(std::move(rec));
+        m_layer_stack.push_back(handle);
+        return handle;
+    }
+
+    void PopLayer() override {
+        if (m_layer_stack.size() > 1) {
+            m_layer_stack.pop_back();
+        }
+    }
+
+    Rml::TextureHandle SaveLayerAsTexture() override {
+        if (!m_layers_supported || m_engine == nullptr) {
+            return 0;
+        }
+
+        const Rml::LayerHandle active = CurrentLayerHandle();
+        if (active == 0) {
+            return 0;
+        }
+        LayerRecord* rec = FindLayerRecord(active);
+        if (rec == nullptr || !FlushLayer(*rec)) {
+            return 0;
+        }
+
+        int x0 = 0, y0 = 0, x1 = m_width, y1 = m_height;
+        if (m_scissor_enabled) {
+            x0 = std::clamp(m_scissor_region.Left(), 0, m_width);
+            y0 = std::clamp(m_scissor_region.Top(), 0, m_height);
+            x1 = std::clamp(m_scissor_region.Right(), 0, m_width);
+            y1 = std::clamp(m_scissor_region.Bottom(), 0, m_height);
+        }
+        const int bw = x1 - x0;
+        const int bh = y1 - y0;
+        if (bw <= 0 || bh <= 0 ||
+            static_cast<uint32_t>(bw) > kMaxTextureDim ||
+            static_cast<uint32_t>(bh) > kMaxTextureDim) {
+            return 0;
+        }
+
+        filament::Texture* saved_tex = CreateRenderableTexture(
+            static_cast<uint32_t>(bw), static_cast<uint32_t>(bh));
+        if (saved_tex == nullptr) {
+            return 0;
+        }
+
+        filament::RenderTarget* copy_rt = filament::RenderTarget::Builder()
+            .texture(filament::RenderTarget::AttachmentPoint::COLOR, saved_tex)
+            .build(*m_engine);
+        if (copy_rt == nullptr) {
+            m_engine->destroy(saved_tex);
+            return 0;
+        }
+
+        // Flip V while copying so saved_tex matches LoadTexture()'s top-down layout.
+        const float inv_w = 1.0f / static_cast<float>(m_width);
+        const float inv_h = 1.0f / static_cast<float>(m_height);
+        const float u0 = static_cast<float>(x0) * inv_w;
+        const float u1 = static_cast<float>(x1) * inv_w;
+        const float v_bot = 1.0f - static_cast<float>(y1) * inv_h;
+        const float v_top = 1.0f - static_cast<float>(y0) * inv_h;
+
+        std::vector<DrawCommand> pass_draws;
+        pass_draws.reserve(2);
+        pass_draws.push_back(MakeClearCommand(static_cast<float>(bw), static_cast<float>(bh)));
+
+        DrawCommand copy = MakeCopyEffectCommand(
+            rec->target->texture,
+            static_cast<float>(bw),
+            static_cast<float>(bh),
+            filament::math::float4{u0, v_bot, u1 - u0, v_top - v_bot},
+            false);
+        pass_draws.push_back(copy);
+
+        if (!EmitOffscreenPass(copy_rt, bw, bh, pass_draws)) {
+            m_engine->destroy(copy_rt);
+            m_engine->destroy(saved_tex);
+            return 0;
+        }
+
+        m_live_textures.insert(saved_tex);
+        m_retired_render_targets.push_back(
+            RetiredRenderTarget{copy_rt, saved_tex, m_frame_counter + kResourceRetireFrames});
+
+        return reinterpret_cast<Rml::TextureHandle>(saved_tex);
+    }
+
+    Rml::CompiledFilterHandle SaveLayerAsMaskImage() override {
+        if (!m_layers_supported || m_engine == nullptr) {
+            return 0;
+        }
+
+        const Rml::LayerHandle active = CurrentLayerHandle();
+        if (active == 0) {
+            return 0;
+        }
+        LayerRecord* rec = FindLayerRecord(active);
+        if (rec == nullptr || !FlushLayer(*rec)) {
+            return 0;
+        }
+
+        auto* filter = new (std::nothrow) CompiledFilter{};
+        if (filter == nullptr) {
+            return 0;
+        }
+        filter->kind = FilterKind::MaskImage;
+        filter->mask_texture = rec->target->texture;
+        m_live_filters.insert(filter);
+        return reinterpret_cast<Rml::CompiledFilterHandle>(filter);
+    }
+
+    Rml::CompiledFilterHandle CompileFilter(
+        const Rml::String& name,
+        const Rml::Dictionary& parameters) override {
+        if (!m_layers_supported) {
+            return 0;
+        }
+
+        auto* filter = new (std::nothrow) CompiledFilter{};
+        if (filter == nullptr) {
+            return 0;
+        }
+
+        if (name == "blur") {
+            filter->kind = FilterKind::Blur;
+            filter->sigma = std::max(0.0f, Rml::Get(parameters, "sigma", 0.0f));
+        } else if (name == "drop-shadow") {
+            filter->kind = FilterKind::DropShadow;
+            filter->sigma = std::max(0.0f, Rml::Get(parameters, "sigma", 0.0f));
+            filter->offset = Rml::Get(parameters, "offset", Rml::Vector2f(0.0f, 0.0f));
+            const Rml::Colourb col = Rml::Get(parameters, "color", Rml::Colourb(0, 0, 0, 255));
+            filter->color_tint = filament::math::float4{
+                static_cast<float>(col.red) / 255.0f,
+                static_cast<float>(col.green) / 255.0f,
+                static_cast<float>(col.blue) / 255.0f,
+                static_cast<float>(col.alpha) / 255.0f
+            };
+        } else if (name == "opacity") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            filter->color_tint = filament::math::float4{1.0f, 1.0f, 1.0f, v};
+        } else if (name == "brightness") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            filter->color_matrix = MakeRowMajorMat4(
+                {v, 0.0f, 0.0f, 0.0f},
+                {0.0f, v, 0.0f, 0.0f},
+                {0.0f, 0.0f, v, 0.0f},
+                {0.0f, 0.0f, 0.0f, 1.0f});
+        } else if (name == "contrast") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            const float off = 0.5f * (1.0f - v);
+            filter->color_matrix = MakeRowMajorMat4(
+                {v, 0.0f, 0.0f, 0.0f},
+                {0.0f, v, 0.0f, 0.0f},
+                {0.0f, 0.0f, v, 0.0f},
+                {0.0f, 0.0f, 0.0f, 1.0f});
+            filter->color_offset = {off, off, off, 0.0f};
+        } else if (name == "invert") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float s = 1.0f - 2.0f * v;
+            filter->color_matrix = MakeRowMajorMat4(
+                {s, 0.0f, 0.0f, 0.0f},
+                {0.0f, s, 0.0f, 0.0f},
+                {0.0f, 0.0f, s, 0.0f},
+                {0.0f, 0.0f, 0.0f, 1.0f});
+            filter->color_offset = {v, v, v, 0.0f};
+        } else if (name == "grayscale") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float iv = 1.0f - v;
+            filter->color_matrix = MakeRowMajorMat4(
+                {0.2126f * v + iv, 0.7152f * v,      0.0722f * v,      0.0f},
+                {0.2126f * v,      0.7152f * v + iv, 0.0722f * v,      0.0f},
+                {0.2126f * v,      0.7152f * v,      0.0722f * v + iv, 0.0f},
+                {0.0f,             0.0f,             0.0f,             1.0f});
+        } else if (name == "sepia") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float iv = 1.0f - v;
+            filter->color_matrix = MakeRowMajorMat4(
+                {0.393f * v + iv, 0.769f * v,      0.189f * v,      0.0f},
+                {0.349f * v,      0.686f * v + iv, 0.168f * v,      0.0f},
+                {0.272f * v,      0.534f * v,      0.131f * v + iv, 0.0f},
+                {0.0f,            0.0f,            0.0f,            1.0f});
+        } else if (name == "saturate") {
+            filter->kind = FilterKind::ColorFilter;
+            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            const float iv = 1.0f - v;
+            filter->color_matrix = MakeRowMajorMat4(
+                {0.2126f * iv + v, 0.7152f * iv,     0.0722f * iv,     0.0f},
+                {0.2126f * iv,     0.7152f * iv + v, 0.0722f * iv,     0.0f},
+                {0.2126f * iv,     0.7152f * iv,     0.0722f * iv + v, 0.0f},
+                {0.0f,             0.0f,             0.0f,             1.0f});
+        } else if (name == "hue-rotate") {
+            filter->kind = FilterKind::ColorFilter;
+            const float angle = Rml::Get(parameters, "value", 0.0f);
+            const float c = std::cos(angle);
+            const float s = std::sin(angle);
+            filter->color_matrix = MakeRowMajorMat4(
+                {0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f, 0.0f},
+                {0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f, 0.0f},
+                {0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0.0f},
+                {0.0f,                              0.0f,                              0.0f,                              1.0f});
+        } else {
+            delete filter;
+            return 0;
+        }
+
+        m_live_filters.insert(filter);
+        return reinterpret_cast<Rml::CompiledFilterHandle>(filter);
+    }
+
+    void ReleaseFilter(Rml::CompiledFilterHandle handle) override {
+        if (handle == 0) {
+            return;
+        }
+        auto* filter = reinterpret_cast<CompiledFilter*>(handle);
+        if (m_live_filters.erase(filter) > 0) {
+            delete filter;
+        }
+    }
+
+    void CompositeLayers(
+        Rml::LayerHandle source,
+        Rml::LayerHandle destination,
+        Rml::BlendMode blend_mode,
+        Rml::Span<const Rml::CompiledFilterHandle> filters) override {
+        if (!m_layers_supported || m_engine == nullptr) {
             return;
         }
 
-        const size_t draw_count = m_draw_commands.size();
-        size_t solid_needed = 0;
-        size_t textured_needed = 0;
-        for (const DrawCommand& cmd : m_draw_commands) {
-            if (cmd.texture != nullptr) {
-                ++textured_needed;
-            } else {
-                ++solid_needed;
+        // 1. Resolve source texture (flushing source layer or snapshotting layer 0 for backdrop-filter)
+        filament::Texture* cur_tex = nullptr;
+        LayerTarget* cur_owned_target = nullptr;
+
+        if (source == 0) {
+            LayerTarget* snap = SnapshotMainDrawsToLayer();
+            if (snap == nullptr) {
+                return;
+            }
+            cur_tex = snap->texture;
+            cur_owned_target = snap;
+        } else {
+            LayerRecord* src_rec = FindLayerRecord(source);
+            if (src_rec == nullptr || !FlushLayer(*src_rec)) {
+                return;
+            }
+            cur_tex = src_rec->target->texture;
+            cur_owned_target = src_rec->target;
+        }
+
+        // Collect valid filter pointers
+        std::vector<const CompiledFilter*> active_filters;
+        active_filters.reserve(filters.size());
+        for (Rml::CompiledFilterHandle fh : filters) {
+            if (fh == 0) {
+                continue;
+            }
+            auto* f = reinterpret_cast<CompiledFilter*>(fh);
+            if (m_live_filters.find(f) != m_live_filters.end()) {
+                active_filters.push_back(f);
             }
         }
 
-        if (!EnsureSolidPool(m_frame_slot, solid_needed) ||
-            !EnsureTexturedPool(m_frame_slot, textured_needed)) {
+        const float fw = static_cast<float>(m_width);
+        const float fh = static_cast<float>(m_height);
+        const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
+
+        // Fast path: single MaskImage compositing directly onto destination (zero extra pass)
+        if (active_filters.size() == 1 &&
+            active_filters[0]->kind == FilterKind::MaskImage &&
+            active_filters[0]->mask_texture != nullptr &&
+            IsTextureAlive(active_filters[0]->mask_texture) &&
+            (destination == 0 || blend_mode == Rml::BlendMode::Blend)) {
+            DrawCommand mask_cmd = MakeMaskEffectCommand(
+                cur_tex, active_filters[0]->mask_texture, fw, fh, destination == 0);
+            mask_cmd.scissor_enabled = m_scissor_enabled;
+            mask_cmd.scissor_region = m_scissor_region;
+
+            if (destination == 0) {
+                if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
+                    m_main_draws.clear();
+                }
+                m_main_draws.push_back(mask_cmd);
+            } else if (LayerRecord* dst_rec = FindLayerRecord(destination)) {
+                dst_rec->pending_draws.push_back(mask_cmd);
+            }
+            return;
+        }
+
+        // 2. Run filter chain in offscreen sRGB premultiplied space
+        const filament::math::float4 uv_clamp = ComputeScissorUvClamp();
+        for (const CompiledFilter* f : active_filters) {
+            if (f->kind == FilterKind::Blur) {
+                if (f->sigma < 0.05f) {
+                    continue;
+                }
+                LayerTarget* blurred = RunGaussianBlur(cur_tex, f->sigma, uv_clamp);
+                if (blurred != nullptr) {
+                    cur_tex = blurred->texture;
+                    cur_owned_target = blurred;
+                }
+            } else if (f->kind == FilterKind::DropShadow) {
+                LayerTarget* shadowed = RunDropShadow(cur_tex, *f, uv_clamp);
+                if (shadowed != nullptr) {
+                    cur_tex = shadowed->texture;
+                    cur_owned_target = shadowed;
+                }
+            } else if (f->kind == FilterKind::MaskImage) {
+                if (f->mask_texture == nullptr || !IsTextureAlive(f->mask_texture)) {
+                    continue;
+                }
+                LayerTarget* out_rt = AcquireLayerTarget();
+                if (out_rt == nullptr) {
+                    continue;
+                }
+                std::vector<DrawCommand> draws;
+                draws.reserve(2);
+                draws.push_back(MakeClearCommand(fw, fh));
+                draws.push_back(MakeMaskEffectCommand(cur_tex, f->mask_texture, fw, fh, false));
+                if (EmitOffscreenPass(out_rt->render_target, m_width, m_height, draws)) {
+                    cur_tex = out_rt->texture;
+                    cur_owned_target = out_rt;
+                }
+            } else if (f->kind == FilterKind::ColorFilter) {
+                LayerTarget* out_rt = AcquireLayerTarget();
+                if (out_rt == nullptr) {
+                    continue;
+                }
+                std::vector<DrawCommand> draws;
+                draws.reserve(2);
+                draws.push_back(MakeClearCommand(fw, fh));
+                DrawCommand cmd = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, false);
+                cmd.color_tint = f->color_tint;
+                cmd.color_matrix = f->color_matrix;
+                cmd.color_offset = f->color_offset;
+                draws.push_back(cmd);
+                if (EmitOffscreenPass(out_rt->render_target, m_width, m_height, draws)) {
+                    cur_tex = out_rt->texture;
+                    cur_owned_target = out_rt;
+                }
+            }
+        }
+
+        // 3. Composite final result into destination
+        if (destination == 0) {
+            if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
+                m_main_draws.clear();
+            }
+            DrawCommand cmd = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, true);
+            cmd.scissor_enabled = m_scissor_enabled;
+            cmd.scissor_region = m_scissor_region;
+            m_main_draws.push_back(cmd);
+            return;
+        }
+
+        LayerRecord* dst_rec = FindLayerRecord(destination);
+        if (dst_rec == nullptr) {
+            return;
+        }
+
+        if (blend_mode == Rml::BlendMode::Replace) {
+            // Rebind destination to a clean target holding cur_tex (never self-sampling).
+            if (cur_owned_target != nullptr &&
+                cur_owned_target != dst_rec->target &&
+                !m_scissor_enabled) {
+                dst_rec->target = cur_owned_target;
+                dst_rec->pending_draws.clear();
+                dst_rec->flushed_once = true;
+            } else {
+                LayerTarget* fresh_rt = AcquireLayerTarget();
+                if (fresh_rt == nullptr) {
+                    return;
+                }
+                std::vector<DrawCommand> draws;
+                draws.reserve(2);
+                draws.push_back(MakeClearCommand(fw, fh));
+                DrawCommand copy = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, false);
+                copy.scissor_enabled = m_scissor_enabled;
+                copy.scissor_region = m_scissor_region;
+                draws.push_back(copy);
+                if (EmitOffscreenPass(fresh_rt->render_target, m_width, m_height, draws)) {
+                    dst_rec->target = fresh_rt;
+                    dst_rec->pending_draws.clear();
+                    dst_rec->flushed_once = true;
+                }
+            }
+        } else {
+            DrawCommand cmd = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, false);
+            cmd.scissor_enabled = m_scissor_enabled;
+            cmd.scissor_region = m_scissor_region;
+            dst_rec->pending_draws.push_back(cmd);
+        }
+    }
+
+private:
+    static constexpr uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+
+    filament::Material* LoadMaterialAsset(const char* path) {
+        const std::vector<uint8_t> bytes = ReadSdlAssetBytes(path);
+        if (bytes.empty()) {
+            return nullptr;
+        }
+        return filament::Material::Builder()
+            .package(bytes.data(), bytes.size())
+            .build(*m_engine);
+    }
+
+    bool CreateUnitQuad() {
+        const std::array<Rml::Vertex, 4> verts = {{
+            {{0.0f, 0.0f}, {255, 255, 255, 255}, {0.0f, 0.0f}},
+            {{1.0f, 0.0f}, {255, 255, 255, 255}, {1.0f, 0.0f}},
+            {{1.0f, 1.0f}, {255, 255, 255, 255}, {1.0f, 1.0f}},
+            {{0.0f, 1.0f}, {255, 255, 255, 255}, {0.0f, 1.0f}}
+        }};
+        const std::array<uint32_t, 6> indices = {0, 1, 2, 0, 2, 3};
+
+        const size_t vb_bytes = sizeof(verts);
+        const size_t ib_bytes = sizeof(indices);
+        auto* vb_copy = new (std::nothrow) uint8_t[vb_bytes];
+        auto* ib_copy = new (std::nothrow) uint8_t[ib_bytes];
+        if (vb_copy == nullptr || ib_copy == nullptr) {
+            delete[] vb_copy;
+            delete[] ib_copy;
+            return false;
+        }
+
+        filament::VertexBuffer* vb = filament::VertexBuffer::Builder()
+            .vertexCount(4)
+            .bufferCount(1)
+            .attribute(filament::VertexAttribute::POSITION, 0,
+                       filament::VertexBuffer::AttributeType::FLOAT2,
+                       offsetof(Rml::Vertex, position), sizeof(Rml::Vertex))
+            .attribute(filament::VertexAttribute::COLOR, 0,
+                       filament::VertexBuffer::AttributeType::UBYTE4,
+                       offsetof(Rml::Vertex, colour), sizeof(Rml::Vertex))
+            .normalized(filament::VertexAttribute::COLOR)
+            .attribute(filament::VertexAttribute::UV0, 0,
+                       filament::VertexBuffer::AttributeType::FLOAT2,
+                       offsetof(Rml::Vertex, tex_coord), sizeof(Rml::Vertex))
+            .build(*m_engine);
+
+        filament::IndexBuffer* ib = filament::IndexBuffer::Builder()
+            .indexCount(6)
+            .bufferType(filament::IndexBuffer::IndexType::UINT)
+            .build(*m_engine);
+
+        if (vb == nullptr || ib == nullptr) {
+            delete[] vb_copy;
+            delete[] ib_copy;
+            if (vb != nullptr) m_engine->destroy(vb);
+            if (ib != nullptr) m_engine->destroy(ib);
+            return false;
+        }
+
+        std::memcpy(vb_copy, verts.data(), vb_bytes);
+        vb->setBufferAt(*m_engine, 0,
+                        filament::VertexBuffer::BufferDescriptor(
+                            vb_copy, vb_bytes, FreeAllocatedBuffer));
+
+        std::memcpy(ib_copy, indices.data(), ib_bytes);
+        ib->setBuffer(*m_engine,
+                      filament::IndexBuffer::BufferDescriptor(
+                          ib_copy, ib_bytes, FreeAllocatedBuffer));
+
+        m_unit_quad = CompiledGeometry{vb, ib, 6};
+        return true;
+    }
+
+    Rml::LayerHandle CurrentLayerHandle() const {
+        return m_layer_stack.empty() ? 0 : m_layer_stack.back();
+    }
+
+    LayerRecord* FindLayerRecord(Rml::LayerHandle handle) {
+        if (handle == 0) {
+            return nullptr;
+        }
+        for (LayerRecord& rec : m_layer_records) {
+            if (rec.handle == handle) {
+                return &rec;
+            }
+        }
+        return nullptr;
+    }
+
+    bool IsTextureAlive(const filament::Texture* tex) const {
+        if (tex == nullptr) {
+            return false;
+        }
+        return tex == m_white_texture ||
+               m_live_textures.find(const_cast<filament::Texture*>(tex)) != m_live_textures.end() ||
+               m_layer_textures.find(const_cast<filament::Texture*>(tex)) != m_layer_textures.end();
+    }
+
+    filament::math::float4 ComputeScissorUvClamp() const {
+        const float inv_w = 1.0f / static_cast<float>(m_width);
+        const float inv_h = 1.0f / static_cast<float>(m_height);
+        const float half_u = 0.5f * inv_w;
+        const float half_v = 0.5f * inv_h;
+
+        if (!m_scissor_enabled) {
+            return {half_u, half_v, 1.0f - half_u, 1.0f - half_v};
+        }
+
+        const int x0 = std::clamp(m_scissor_region.Left(), 0, m_width);
+        const int y0 = std::clamp(m_scissor_region.Top(), 0, m_height);
+        const int x1 = std::clamp(m_scissor_region.Right(), 0, m_width);
+        const int y1 = std::clamp(m_scissor_region.Bottom(), 0, m_height);
+
+        const float min_u = std::clamp(static_cast<float>(x0) * inv_w + half_u, 0.0f, 1.0f);
+        const float max_u = std::clamp(static_cast<float>(x1) * inv_w - half_u, min_u, 1.0f);
+        const float min_v = std::clamp(1.0f - static_cast<float>(y1) * inv_h + half_v, 0.0f, 1.0f);
+        const float max_v = std::clamp(1.0f - static_cast<float>(y0) * inv_h - half_v, min_v, 1.0f);
+        return {min_u, min_v, max_u, max_v};
+    }
+
+    DrawCommand MakeClearCommand(float w, float h) const {
+        DrawCommand cmd{};
+        cmd.kind = DrawKind::Clear;
+        cmd.rect = {0.0f, 0.0f, w, h};
+        return cmd;
+    }
+
+    DrawCommand MakeCopyEffectCommand(
+        filament::Texture* src_tex,
+        float w,
+        float h,
+        const filament::math::float4& uv_rect,
+        bool to_linear) const {
+        DrawCommand cmd{};
+        cmd.kind = DrawKind::EffectQuad;
+        cmd.texture = src_tex;
+        cmd.mask_texture = m_white_texture;
+        cmd.rect = {0.0f, 0.0f, w, h};
+        cmd.uv_rect = uv_rect;
+        cmd.params0 = {0.0f, to_linear ? 1.0f : 0.0f, 0.0f, 1.0f};
+        cmd.uv_clamp = {0.0f, 0.0f, 1.0f, 1.0f};
+        cmd.color_tint = {1.0f, 1.0f, 1.0f, 1.0f};
+        cmd.color_matrix = filament::math::mat4f();
+        cmd.color_offset = {0.0f, 0.0f, 0.0f, 0.0f};
+        return cmd;
+    }
+
+    DrawCommand MakeMaskEffectCommand(
+        filament::Texture* src_tex,
+        filament::Texture* mask_tex,
+        float w,
+        float h,
+        bool to_linear) const {
+        DrawCommand cmd = MakeCopyEffectCommand(
+            src_tex, w, h, filament::math::float4{0.0f, 1.0f, 1.0f, -1.0f}, to_linear);
+        cmd.mask_texture = mask_tex != nullptr ? mask_tex : m_white_texture;
+        cmd.params0.x = 2.0f;
+        return cmd;
+    }
+
+    LayerTarget* AcquireLayerTarget() {
+        auto& pool = m_layer_pools[m_frame_slot];
+        const uint32_t uw = static_cast<uint32_t>(m_width);
+        const uint32_t uh = static_cast<uint32_t>(m_height);
+
+        if (m_layer_used_in_slot < pool.size()) {
+            LayerTarget& existing = pool[m_layer_used_in_slot];
+            if (existing.width == uw && existing.height == uh &&
+                existing.texture != nullptr && existing.render_target != nullptr) {
+                ++m_layer_used_in_slot;
+                return &existing;
+            }
+        }
+
+        filament::Texture* tex = CreateRenderableTexture(uw, uh);
+        if (tex == nullptr) {
+            return nullptr;
+        }
+        filament::RenderTarget* rt = filament::RenderTarget::Builder()
+            .texture(filament::RenderTarget::AttachmentPoint::COLOR, tex)
+            .build(*m_engine);
+        if (rt == nullptr) {
+            m_engine->destroy(tex);
+            return nullptr;
+        }
+
+        m_layer_textures.insert(tex);
+        pool.push_back(LayerTarget{tex, rt, uw, uh});
+        m_layer_used_in_slot = pool.size();
+        return &pool.back();
+    }
+
+    OffscreenPassNode* AcquirePassNode() {
+        auto& nodes = m_pass_nodes[m_frame_slot];
+        const size_t idx = m_active_pass_count[m_frame_slot];
+        if (idx < nodes.size()) {
+            ++m_active_pass_count[m_frame_slot];
+            return &nodes[idx];
+        }
+
+        OffscreenPassNode node{};
+        node.scene = m_engine->createScene();
+        node.view = m_engine->createView();
+        node.camera_entity = utils::EntityManager::get().create();
+        node.camera = !node.camera_entity.isNull()
+            ? m_engine->createCamera(node.camera_entity)
+            : nullptr;
+        node.renderable = utils::EntityManager::get().create();
+
+        if (node.scene == nullptr || node.view == nullptr ||
+            node.camera == nullptr || node.renderable.isNull()) {
+            if (node.view != nullptr) m_engine->destroy(node.view);
+            if (node.camera != nullptr) m_engine->destroyCameraComponent(node.camera_entity);
+            if (!node.camera_entity.isNull()) utils::EntityManager::get().destroy(node.camera_entity);
+            if (node.scene != nullptr) m_engine->destroy(node.scene);
+            if (!node.renderable.isNull()) utils::EntityManager::get().destroy(node.renderable);
+            return nullptr;
+        }
+
+        node.view->setScene(node.scene);
+        node.view->setCamera(node.camera);
+        node.view->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
+        node.view->setPostProcessingEnabled(false);
+        node.view->setShadowingEnabled(false);
+        node.view->setFrustumCullingEnabled(false);
+        node.view->setScreenSpaceRefractionEnabled(false);
+        node.view->setAntiAliasing(filament::View::AntiAliasing::NONE);
+        node.view->setDithering(filament::View::Dithering::NONE);
+
+        nodes.push_back(node);
+        ++m_active_pass_count[m_frame_slot];
+        return &nodes.back();
+    }
+
+    bool FlushLayer(LayerRecord& rec) {
+        if (rec.target == nullptr) {
+            return false;
+        }
+        if (rec.flushed_once && rec.pending_draws.empty()) {
+            return true;
+        }
+
+        const float fw = static_cast<float>(m_width);
+        const float fh = static_cast<float>(m_height);
+
+        std::vector<DrawCommand> draws;
+        if (rec.flushed_once) {
+            // Preserve existing layer pixels in a fresh target so we never self-sample.
+            LayerTarget* fresh_rt = AcquireLayerTarget();
+            if (fresh_rt == nullptr) {
+                return false;
+            }
+            draws.reserve(rec.pending_draws.size() + 2);
+            draws.push_back(MakeClearCommand(fw, fh));
+            draws.push_back(MakeCopyEffectCommand(
+                rec.target->texture, fw, fh,
+                filament::math::float4{0.0f, 1.0f, 1.0f, -1.0f}, false));
+            draws.insert(draws.end(), rec.pending_draws.begin(), rec.pending_draws.end());
+            rec.pending_draws.clear();
+
+            if (!EmitOffscreenPass(fresh_rt->render_target, m_width, m_height, draws)) {
+                return false;
+            }
+            rec.target = fresh_rt;
+            return true;
+        }
+
+        draws.reserve(rec.pending_draws.size() + 1);
+        draws.push_back(MakeClearCommand(fw, fh));
+        draws.insert(draws.end(), rec.pending_draws.begin(), rec.pending_draws.end());
+        rec.pending_draws.clear();
+
+        if (!EmitOffscreenPass(rec.target->render_target, m_width, m_height, draws)) {
+            return false;
+        }
+        rec.flushed_once = true;
+        return true;
+    }
+
+    LayerTarget* SnapshotMainDrawsToLayer() {
+        LayerTarget* snap = AcquireLayerTarget();
+        if (snap == nullptr) {
+            return nullptr;
+        }
+
+        std::vector<DrawCommand> draws;
+        draws.reserve(m_main_draws.size() + 1);
+        draws.push_back(MakeClearCommand(static_cast<float>(m_width), static_cast<float>(m_height)));
+        for (DrawCommand cmd : m_main_draws) {
+            if (cmd.kind == DrawKind::EffectQuad) {
+                cmd.params0.y = 0.0f; // Keep sRGB premul inside offscreen snapshot
+            }
+            draws.push_back(cmd);
+        }
+
+        if (!EmitOffscreenPass(snap->render_target, m_width, m_height, draws)) {
+            return nullptr;
+        }
+        return snap;
+    }
+
+    LayerTarget* RunGaussianBlur(
+        filament::Texture* src_tex,
+        float sigma,
+        const filament::math::float4& uv_clamp) {
+        const int iterations = sigma > 16.0f ? 2 : 1;
+        const float iter_sigma = iterations > 1 ? (sigma * 0.70710678f) : sigma;
+        const float step_px = std::max(1.0f, (iter_sigma * 2.5f) / 10.0f);
+
+        const float fw = static_cast<float>(m_width);
+        const float fh = static_cast<float>(m_height);
+        const float inv_w = 1.0f / fw;
+        const float inv_h = 1.0f / fh;
+        const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
+
+        filament::Texture* cur = src_tex;
+        LayerTarget* last_rt = nullptr;
+
+        for (int it = 0; it < iterations; ++it) {
+            // Horizontal pass
+            LayerTarget* rt_h = AcquireLayerTarget();
+            if (rt_h == nullptr) {
+                return last_rt;
+            }
+            {
+                std::vector<DrawCommand> draws;
+                draws.reserve(2);
+                draws.push_back(MakeClearCommand(fw, fh));
+                DrawCommand blur_h = MakeCopyEffectCommand(cur, fw, fh, full_uv, false);
+                blur_h.params0 = {1.0f, 0.0f, iter_sigma, step_px};
+                blur_h.blur_dir = {inv_w, 0.0f, 0.0f, 0.0f};
+                blur_h.uv_clamp = uv_clamp;
+                draws.push_back(blur_h);
+                if (!EmitOffscreenPass(rt_h->render_target, m_width, m_height, draws)) {
+                    return last_rt;
+                }
+            }
+
+            // Vertical pass
+            LayerTarget* rt_v = AcquireLayerTarget();
+            if (rt_v == nullptr) {
+                return rt_h;
+            }
+            {
+                std::vector<DrawCommand> draws;
+                draws.reserve(2);
+                draws.push_back(MakeClearCommand(fw, fh));
+                DrawCommand blur_v = MakeCopyEffectCommand(rt_h->texture, fw, fh, full_uv, false);
+                blur_v.params0 = {1.0f, 0.0f, iter_sigma, step_px};
+                blur_v.blur_dir = {0.0f, inv_h, 0.0f, 0.0f};
+                blur_v.uv_clamp = uv_clamp;
+                draws.push_back(blur_v);
+                if (!EmitOffscreenPass(rt_v->render_target, m_width, m_height, draws)) {
+                    return rt_h;
+                }
+            }
+
+            cur = rt_v->texture;
+            last_rt = rt_v;
+        }
+        return last_rt;
+    }
+
+    LayerTarget* RunDropShadow(
+        filament::Texture* src_tex,
+        const CompiledFilter& filter,
+        const filament::math::float4& uv_clamp) {
+        const float fw = static_cast<float>(m_width);
+        const float fh = static_cast<float>(m_height);
+        const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
+
+        // 1. Render tinted silhouette shifted by offset
+        LayerTarget* shadow_rt = AcquireLayerTarget();
+        if (shadow_rt == nullptr) {
+            return nullptr;
+        }
+        {
+            std::vector<DrawCommand> draws;
+            draws.reserve(2);
+            draws.push_back(MakeClearCommand(fw, fh));
+            DrawCommand tint = MakeCopyEffectCommand(src_tex, fw, fh, full_uv, false);
+            tint.rect = {filter.offset.x, filter.offset.y, fw, fh};
+            tint.params0 = {3.0f, 0.0f, 0.0f, 1.0f};
+            tint.color_tint = filter.color_tint;
+            draws.push_back(tint);
+            if (!EmitOffscreenPass(shadow_rt->render_target, m_width, m_height, draws)) {
+                return nullptr;
+            }
+        }
+
+        filament::Texture* shadow_tex = shadow_rt->texture;
+        if (filter.sigma >= 0.05f) {
+            if (LayerTarget* blurred = RunGaussianBlur(shadow_tex, filter.sigma, uv_clamp)) {
+                shadow_tex = blurred->texture;
+            }
+        }
+
+        // 2. Merge shadow underneath original source
+        LayerTarget* merged_rt = AcquireLayerTarget();
+        if (merged_rt == nullptr) {
+            return nullptr;
+        }
+        {
+            std::vector<DrawCommand> draws;
+            draws.reserve(3);
+            draws.push_back(MakeClearCommand(fw, fh));
+            draws.push_back(MakeCopyEffectCommand(shadow_tex, fw, fh, full_uv, false));
+            draws.push_back(MakeCopyEffectCommand(src_tex, fw, fh, full_uv, false));
+            if (!EmitOffscreenPass(merged_rt->render_target, m_width, m_height, draws)) {
+                return nullptr;
+            }
+        }
+        return merged_rt;
+    }
+
+    bool EmitOffscreenPass(
+        filament::RenderTarget* target_rt,
+        int view_w,
+        int view_h,
+        const std::vector<DrawCommand>& draws) {
+        if (target_rt == nullptr || draws.empty() || view_w <= 0 || view_h <= 0) {
+            return false;
+        }
+
+        OffscreenPassNode* node = AcquirePassNode();
+        if (node == nullptr) {
+            return false;
+        }
+
+        node->view->setRenderTarget(target_rt);
+        node->view->setViewport({
+            0, 0, static_cast<uint32_t>(view_w), static_cast<uint32_t>(view_h)
+        });
+        node->camera->setProjection(
+            filament::Camera::Projection::ORTHO,
+            0.0, static_cast<double>(view_w),
+            static_cast<double>(view_h), 0.0,
+            -10000.0, 10000.0);
+
+        if (!BuildRenderable(node->renderable, draws, view_w, view_h, false)) {
+            return false;
+        }
+
+        node->renderable_built = true;
+        node->scene->addEntity(node->renderable);
+        node->in_scene = true;
+        return true;
+    }
+
+    void BuildMainRenderable() {
+        if (m_main_draws.empty()) {
+            return;
+        }
+        if (BuildRenderable(m_ui_renderables[m_frame_slot], m_main_draws, m_width, m_height, true)) {
+            m_renderable_built[m_frame_slot] = true;
+            m_ui_scene->addEntity(m_ui_renderables[m_frame_slot]);
+        }
+    }
+
+    bool BuildRenderable(
+        utils::Entity entity,
+        const std::vector<DrawCommand>& draws,
+        int target_w,
+        int target_h,
+        bool is_main_view) {
+        if (m_engine == nullptr || m_material == nullptr || draws.empty()) {
+            return false;
+        }
+
+        const size_t draw_count = draws.size();
+        size_t need_solid = 0;
+        size_t need_textured = 0;
+        size_t need_effect = 0;
+        size_t need_clear = 0;
+
+        for (const DrawCommand& cmd : draws) {
+            if (cmd.kind == DrawKind::Clear) {
+                ++need_clear;
+            } else if (cmd.kind == DrawKind::EffectQuad) {
+                ++need_effect;
+            } else if (cmd.texture != nullptr) {
+                ++need_textured;
+            } else {
+                ++need_solid;
+            }
+        }
+
+        if (!EnsureSolidPool(m_frame_slot, m_solid_used_in_slot + need_solid) ||
+            !EnsureTexturedPool(m_frame_slot, m_textured_used_in_slot + need_textured) ||
+            !EnsureEffectPool(m_frame_slot, m_effect_used_in_slot + need_effect) ||
+            !EnsureClearPool(m_frame_slot, m_clear_used_in_slot + need_clear)) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: MaterialInstance pool allocation failed.");
-            return;
+            return false;
         }
 
         filament::RenderableManager::Builder builder(draw_count);
@@ -703,64 +1762,103 @@ private:
                .castShadows(false)
                .priority(4);
 
-        size_t solid_idx = 0;
-        size_t textured_idx = 0;
-
         for (size_t i = 0; i < draw_count; ++i) {
-            const DrawCommand& cmd = m_draw_commands[i];
+            const DrawCommand& cmd = draws[i];
             filament::MaterialInstance* mi = nullptr;
+            const CompiledGeometry* geom = nullptr;
 
-            if (cmd.texture != nullptr) {
-                TexturedMiSlot& slot = m_textured_mi_pools[m_frame_slot][textured_idx++];
+            if (cmd.kind == DrawKind::Clear) {
+                mi = m_clear_mi_pools[m_frame_slot][m_clear_used_in_slot++];
+                mi->setParameter("rect", cmd.rect);
+                mi->unsetScissor();
+                geom = &m_unit_quad;
+            } else if (cmd.kind == DrawKind::EffectQuad) {
+                EffectMiSlot& slot = m_effect_mi_pools[m_frame_slot][m_effect_used_in_slot++];
                 mi = slot.mi;
-                if (slot.bound_texture != cmd.texture) {
-                    mi->setParameter("albedo", cmd.texture, m_sampler);
-                    slot.bound_texture = cmd.texture;
+
+                filament::Texture* src_t =
+                    (cmd.texture != nullptr && IsTextureAlive(cmd.texture))
+                        ? cmd.texture
+                        : m_white_texture;
+                filament::Texture* msk_t =
+                    (cmd.mask_texture != nullptr && IsTextureAlive(cmd.mask_texture))
+                        ? cmd.mask_texture
+                        : m_white_texture;
+
+                if (slot.bound_source != src_t) {
+                    mi->setParameter("sourceTex", src_t, m_sampler);
+                    slot.bound_source = src_t;
                 }
+                if (slot.bound_mask != msk_t) {
+                    mi->setParameter("maskTex", msk_t, m_sampler);
+                    slot.bound_mask = msk_t;
+                }
+
+                mi->setParameter("rect", cmd.rect);
+                mi->setParameter("uvRect", cmd.uv_rect);
+                mi->setParameter("params0", cmd.params0);
+                mi->setParameter("blurDir", cmd.blur_dir);
+                mi->setParameter("uvClamp", cmd.uv_clamp);
+                mi->setParameter("colorTint", cmd.color_tint);
+                mi->setParameter("colorMatrix", cmd.color_matrix);
+                mi->setParameter("colorOffset", cmd.color_offset);
+                geom = &m_unit_quad;
             } else {
-                mi = m_solid_mi_pools[m_frame_slot][solid_idx++];
+                if (cmd.texture != nullptr) {
+                    TexturedMiSlot& slot =
+                        m_textured_mi_pools[m_frame_slot][m_textured_used_in_slot++];
+                    mi = slot.mi;
+                    if (slot.bound_texture != cmd.texture) {
+                        mi->setParameter("albedo", cmd.texture, m_sampler);
+                        slot.bound_texture = cmd.texture;
+                    }
+                } else {
+                    mi = m_solid_mi_pools[m_frame_slot][m_solid_used_in_slot++];
+                }
+
+                mi->setParameter("transform", cmd.transform);
+                mi->setParameter(
+                    "translation",
+                    filament::math::float2{cmd.translation.x, cmd.translation.y});
+                mi->setParameter("toLinear", is_main_view ? 1.0f : 0.0f);
+                geom = cmd.geometry;
             }
 
-            mi->setParameter("transform", cmd.transform);
-            mi->setParameter(
-                "translation",
-                filament::math::float2{cmd.translation.x, cmd.translation.y});
-
-            if (cmd.scissor_enabled) {
-                const int x0 = std::clamp(cmd.scissor_region.Left(), 0, m_width);
-                const int y0 = std::clamp(cmd.scissor_region.Top(), 0, m_height);
-                const int x1 = std::clamp(cmd.scissor_region.Right(), 0, m_width);
-                const int y1 = std::clamp(cmd.scissor_region.Bottom(), 0, m_height);
-                const uint32_t w = static_cast<uint32_t>(std::max(0, x1 - x0));
-                const uint32_t h = static_cast<uint32_t>(std::max(0, y1 - y0));
-                const uint32_t filament_bottom = static_cast<uint32_t>(m_height - y1);
-                mi->setScissor(static_cast<uint32_t>(x0), filament_bottom, w, h);
-            } else {
-                mi->unsetScissor();
+            if (cmd.kind != DrawKind::Clear) {
+                if (cmd.scissor_enabled) {
+                    const int x0 = std::clamp(cmd.scissor_region.Left(), 0, target_w);
+                    const int y0 = std::clamp(cmd.scissor_region.Top(), 0, target_h);
+                    const int x1 = std::clamp(cmd.scissor_region.Right(), 0, target_w);
+                    const int y1 = std::clamp(cmd.scissor_region.Bottom(), 0, target_h);
+                    const uint32_t w = static_cast<uint32_t>(std::max(0, x1 - x0));
+                    const uint32_t h = static_cast<uint32_t>(std::max(0, y1 - y0));
+                    const uint32_t filament_bottom = static_cast<uint32_t>(target_h - y1);
+                    mi->setScissor(static_cast<uint32_t>(x0), filament_bottom, w, h);
+                } else {
+                    mi->unsetScissor();
+                }
             }
 
             const uint16_t order = static_cast<uint16_t>(std::min<size_t>(i, kMaxBlendOrder));
             builder.geometry(
                 i,
                 filament::RenderableManager::PrimitiveType::TRIANGLES,
-                cmd.geometry->vb,
-                cmd.geometry->ib,
+                geom->vb,
+                geom->ib,
                 0,
-                cmd.geometry->index_count);
+                geom->index_count);
             builder.material(i, mi);
             builder.blendOrder(i, order);
             builder.globalBlendOrderEnabled(i, true);
         }
 
-        if (builder.build(*m_engine, m_ui_renderables[m_frame_slot]) ==
+        if (builder.build(*m_engine, entity) !=
             filament::RenderableManager::Builder::Result::Success) {
-            m_renderable_built[m_frame_slot] = true;
-            m_ui_scene->addEntity(m_ui_renderables[m_frame_slot]);
-            m_in_scene_slot = static_cast<int>(m_frame_slot);
-        } else {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: RenderableManager::Builder::build failed.");
+            return false;
         }
+        return true;
     }
 
     filament::Texture* CreateTextureFromRGBA(const uint8_t* rgba, uint32_t w, uint32_t h) {
@@ -801,10 +1899,46 @@ private:
         return tex;
     }
 
+    filament::Texture* CreateRenderableTexture(uint32_t w, uint32_t h) {
+        if (m_engine == nullptr ||
+            w == 0 || h == 0 || w > kMaxTextureDim || h > kMaxTextureDim) {
+            return nullptr;
+        }
+
+        filament::Texture* tex = filament::Texture::Builder()
+            .width(w)
+            .height(h)
+            .levels(1)
+            .sampler(filament::Texture::Sampler::SAMPLER_2D)
+            .format(filament::Texture::InternalFormat::RGBA8)
+            .usage(filament::Texture::Usage::COLOR_ATTACHMENT |
+                   filament::Texture::Usage::SAMPLEABLE)
+            .build(*m_engine);
+
+        if (tex == nullptr) {
+            return nullptr;
+        }
+
+        // Zero-initialize once on allocation so VRAM never contains NaN.
+        const size_t byte_count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        auto* zeros = new (std::nothrow) uint8_t[byte_count]();
+        if (zeros != nullptr) {
+            filament::Texture::PixelBufferDescriptor pbd(
+                zeros, byte_count,
+                filament::Texture::Format::RGBA,
+                filament::Texture::Type::UBYTE,
+                FreeAllocatedBuffer);
+            tex->setImage(*m_engine, 0, std::move(pbd));
+        }
+
+        return tex;
+    }
+
     void DetachActiveRenderableFromScene() {
         if (m_in_scene_slot >= 0) {
-            if (m_ui_scene != nullptr) {
-                m_ui_scene->remove(m_ui_renderables[static_cast<size_t>(m_in_scene_slot)]);
+            const size_t slot = static_cast<size_t>(m_in_scene_slot);
+            if (m_ui_scene != nullptr && m_renderable_built[slot]) {
+                m_ui_scene->remove(m_ui_renderables[slot]);
             }
             m_in_scene_slot = -1;
         }
@@ -818,29 +1952,139 @@ private:
         m_renderable_built[slot] = false;
     }
 
-    void RetireStaleTexturedMaterialInstances(size_t slot) {
+    void ClearOffscreenPassRenderables(size_t slot) {
         if (m_engine == nullptr) {
             return;
         }
-        auto& pool = m_textured_mi_pools[slot];
-        std::erase_if(pool, [this](const TexturedMiSlot& entry) {
-            if (entry.bound_texture != nullptr &&
-                m_live_textures.find(entry.bound_texture) == m_live_textures.end()) {
-                if (entry.mi != nullptr) {
-                    m_engine->destroy(entry.mi);
-                }
+        for (OffscreenPassNode& node : m_pass_nodes[slot]) {
+            if (node.in_scene && node.scene != nullptr) {
+                node.scene->remove(node.renderable);
+                node.in_scene = false;
+            }
+            if (node.renderable_built) {
+                m_engine->getRenderableManager().destroy(node.renderable);
+                node.renderable_built = false;
+            }
+            if (node.view != nullptr) {
+                node.view->setRenderTarget(nullptr);
+            }
+        }
+        m_active_pass_count[slot] = 0;
+    }
+
+    void DestroyOffscreenPassNodes(size_t slot) {
+        ClearOffscreenPassRenderables(slot);
+        if (m_engine == nullptr) {
+            return;
+        }
+        for (OffscreenPassNode& node : m_pass_nodes[slot]) {
+            if (!node.renderable.isNull()) {
+                utils::EntityManager::get().destroy(node.renderable);
+            }
+            if (node.view != nullptr) {
+                m_engine->destroy(node.view);
+            }
+            if (node.camera != nullptr) {
+                m_engine->destroyCameraComponent(node.camera_entity);
+            }
+            if (!node.camera_entity.isNull()) {
+                utils::EntityManager::get().destroy(node.camera_entity);
+            }
+            if (node.scene != nullptr) {
+                m_engine->destroy(node.scene);
+            }
+        }
+        m_pass_nodes[slot].clear();
+    }
+
+    void DestroyEffectAndClearPools(size_t slot) {
+        if (m_engine == nullptr) {
+            return;
+        }
+        for (EffectMiSlot& entry : m_effect_mi_pools[slot]) {
+            if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+        }
+        m_effect_mi_pools[slot].clear();
+
+        for (filament::MaterialInstance* mi : m_clear_mi_pools[slot]) {
+            if (mi != nullptr) m_engine->destroy(mi);
+        }
+        m_clear_mi_pools[slot].clear();
+    }
+
+    void DestroyAllMaterialInstancePools() {
+        if (m_engine == nullptr) {
+            return;
+        }
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
+                if (mi != nullptr) m_engine->destroy(mi);
+            }
+            m_solid_mi_pools[s].clear();
+
+            for (TexturedMiSlot& entry : m_textured_mi_pools[s]) {
+                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+            }
+            m_textured_mi_pools[s].clear();
+
+            DestroyEffectAndClearPools(s);
+        }
+    }
+
+    void DestroyAllLayerTargets() {
+        if (m_engine == nullptr) {
+            return;
+        }
+        for (size_t s = 0; s < kFrameRingSize; ++s) {
+            for (LayerTarget& lt : m_layer_pools[s]) {
+                if (lt.render_target != nullptr) m_engine->destroy(lt.render_target);
+                if (lt.texture != nullptr) m_engine->destroy(lt.texture);
+            }
+            m_layer_pools[s].clear();
+        }
+        m_layer_textures.clear();
+    }
+
+    void RetireStaleMaterialInstances(size_t slot) {
+        if (m_engine == nullptr) {
+            return;
+        }
+
+        std::erase_if(m_textured_mi_pools[slot], [this](const TexturedMiSlot& entry) {
+            if (entry.bound_texture != nullptr && !IsTextureAlive(entry.bound_texture)) {
+                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+                return true;
+            }
+            return false;
+        });
+
+        std::erase_if(m_effect_mi_pools[slot], [this](const EffectMiSlot& entry) {
+            const bool src_dead = entry.bound_source != nullptr && !IsTextureAlive(entry.bound_source);
+            const bool msk_dead = entry.bound_mask != nullptr && !IsTextureAlive(entry.bound_mask);
+            if (src_dead || msk_dead) {
+                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
                 return true;
             }
             return false;
         });
     }
 
-    bool IsTextureBoundInAnyPool(const filament::Texture* tex) const {
+    bool IsTextureStillReferenced(const filament::Texture* tex) const {
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             for (const TexturedMiSlot& entry : m_textured_mi_pools[s]) {
                 if (entry.bound_texture == tex) {
                     return true;
                 }
+            }
+            for (const EffectMiSlot& entry : m_effect_mi_pools[s]) {
+                if (entry.bound_source == tex || entry.bound_mask == tex) {
+                    return true;
+                }
+            }
+        }
+        for (const RetiredRenderTarget& rrt : m_retired_render_targets) {
+            if (rrt.attached_tex == tex) {
+                return true;
             }
         }
         return false;
@@ -851,6 +2095,18 @@ private:
             return;
         }
 
+        // 1. Destroy retired RenderTargets FIRST
+        std::erase_if(m_retired_render_targets, [this](const RetiredRenderTarget& item) {
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
+            }
+            if (item.rt != nullptr) {
+                m_engine->destroy(item.rt);
+            }
+            return true;
+        });
+
+        // 2. Destroy retired Geometries
         std::erase_if(m_retired_geometries, [this](const RetiredGeometry& item) {
             if (m_frame_counter < item.destroy_after_frame) {
                 return false;
@@ -863,11 +2119,12 @@ private:
             return true;
         });
 
+        // 3. Destroy retired Textures ONLY when 0 MIs and 0 RenderTargets reference them
         std::erase_if(m_retired_textures, [this](const RetiredTexture& item) {
             if (m_frame_counter < item.destroy_after_frame) {
                 return false;
             }
-            if (item.tex != nullptr && IsTextureBoundInAnyPool(item.tex)) {
+            if (item.tex != nullptr && IsTextureStillReferenced(item.tex)) {
                 return false;
             }
             if (item.tex != nullptr) {
@@ -881,6 +2138,12 @@ private:
         if (m_engine == nullptr) {
             return;
         }
+
+        for (RetiredRenderTarget& item : m_retired_render_targets) {
+            if (item.rt != nullptr) m_engine->destroy(item.rt);
+        }
+        m_retired_render_targets.clear();
+
         for (RetiredGeometry& item : m_retired_geometries) {
             if (item.geom != nullptr) {
                 if (item.geom->vb != nullptr) m_engine->destroy(item.geom->vb);
@@ -891,9 +2154,7 @@ private:
         m_retired_geometries.clear();
 
         for (RetiredTexture& item : m_retired_textures) {
-            if (item.tex != nullptr) {
-                m_engine->destroy(item.tex);
-            }
+            if (item.tex != nullptr) m_engine->destroy(item.tex);
         }
         m_retired_textures.clear();
     }
@@ -906,9 +2167,7 @@ private:
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_material->createInstance();
-            if (mi == nullptr) {
-                return false;
-            }
+            if (mi == nullptr) return false;
             mi->setParameter("albedo", m_white_texture, m_sampler);
             pool.push_back(mi);
         }
@@ -923,10 +2182,48 @@ private:
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_material->createInstance();
-            if (mi == nullptr) {
-                return false;
-            }
+            if (mi == nullptr) return false;
             pool.push_back(TexturedMiSlot{mi, nullptr});
+        }
+        return true;
+    }
+
+    bool EnsureEffectPool(size_t slot, size_t count) {
+        if (count == 0) {
+            return true;
+        }
+        if (m_effect_material == nullptr) {
+            return false;
+        }
+        auto& pool = m_effect_mi_pools[slot];
+        if (pool.size() >= count) {
+            return true;
+        }
+        pool.reserve(count);
+        while (pool.size() < count) {
+            filament::MaterialInstance* mi = m_effect_material->createInstance();
+            if (mi == nullptr) return false;
+            pool.push_back(EffectMiSlot{mi, nullptr, nullptr});
+        }
+        return true;
+    }
+
+    bool EnsureClearPool(size_t slot, size_t count) {
+        if (count == 0) {
+            return true;
+        }
+        if (m_clear_material == nullptr) {
+            return false;
+        }
+        auto& pool = m_clear_mi_pools[slot];
+        if (pool.size() >= count) {
+            return true;
+        }
+        pool.reserve(count);
+        while (pool.size() < count) {
+            filament::MaterialInstance* mi = m_clear_material->createInstance();
+            if (mi == nullptr) return false;
+            pool.push_back(mi);
         }
         return true;
     }
@@ -936,9 +2233,14 @@ private:
     int m_height = 1;
 
     filament::Material* m_material = nullptr;
+    filament::Material* m_clear_material = nullptr;
+    filament::Material* m_effect_material = nullptr;
+    bool m_layers_supported = false;
+
     filament::Texture* m_white_texture = nullptr;
     filament::TextureSampler m_sampler;
     filament::ColorGrading* m_color_grading = nullptr;
+    CompiledGeometry m_unit_quad{};
 
     filament::Scene* m_ui_scene = nullptr;
     filament::View* m_ui_view = nullptr;
@@ -949,16 +2251,35 @@ private:
     std::array<bool, kFrameRingSize> m_renderable_built{};
     int m_in_scene_slot = -1;
 
+    std::array<std::vector<OffscreenPassNode>, kFrameRingSize> m_pass_nodes;
+    std::array<size_t, kFrameRingSize> m_active_pass_count{};
+    std::array<std::vector<LayerTarget>, kFrameRingSize> m_layer_pools;
+    std::unordered_set<filament::Texture*> m_layer_textures;
+
     std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_solid_mi_pools;
     std::array<std::vector<TexturedMiSlot>, kFrameRingSize> m_textured_mi_pools;
+    std::array<std::vector<EffectMiSlot>, kFrameRingSize> m_effect_mi_pools;
+    std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_clear_mi_pools;
 
-    std::vector<DrawCommand> m_draw_commands;
+    size_t m_layer_used_in_slot = 0;
+    size_t m_solid_used_in_slot = 0;
+    size_t m_textured_used_in_slot = 0;
+    size_t m_effect_used_in_slot = 0;
+    size_t m_clear_used_in_slot = 0;
+
+    std::vector<DrawCommand> m_main_draws;
+    std::vector<LayerRecord> m_layer_records;
+    std::vector<Rml::LayerHandle> m_layer_stack;
+    Rml::LayerHandle m_next_layer_handle = 1;
+
     std::unordered_set<CompiledGeometry*> m_live_geometries;
     std::unordered_set<filament::Texture*> m_live_textures;
+    std::unordered_set<CompiledFilter*> m_live_filters;
 
     size_t m_frame_slot = 0;
     uint64_t m_frame_counter = 0;
     bool m_rendered_since_prep = true;
+    std::vector<RetiredRenderTarget> m_retired_render_targets;
     std::vector<RetiredGeometry> m_retired_geometries;
     std::vector<RetiredTexture> m_retired_textures;
 
