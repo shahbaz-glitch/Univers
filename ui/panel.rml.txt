@@ -1,0 +1,336 @@
+<rml>
+<head>
+  <title>Slide Panel</title>
+  <style>
+    body {
+      margin: 0px;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    #slide-stage {
+      position: absolute;
+      left: 0px;
+      top: 0px;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    #slide-panel {
+      position: absolute;
+      left: 3.9%;
+      top: 6%;
+      width: 74.6%;
+      height: 90.65%;
+      box-sizing: border-box;
+      border: 1dp #19313b;
+      border-radius: 33dp 60dp 60dp 33dp;
+      background-color: #020405;
+      overflow: hidden;
+      transform: translateX(0%);
+      transition: transform 0.72s cubic-in-out;
+    }
+
+    /* Closed state */
+    #slide-panel.closed {
+      transform: translateX(-110%);
+    }
+
+    /* Soft neutral right-side edge */
+    #slide-edge {
+      position: absolute;
+      right: 0dp;
+      top: 52dp;
+      bottom: 52dp;
+      width: 2dp;
+      border-radius: 1dp;
+      decorator: linear-gradient(
+        to bottom,
+        transparent 0%,
+        #132933 5%,
+        #214654 19%,
+        #3c6e80 43%,
+        #5b94a8 50%,
+        #3c6e80 57%,
+        #214654 81%,
+        #132933 95%,
+        transparent 100%
+      ) border-box;
+      box-shadow:
+        rgba(110, 180, 200, 48) 0px 0px 2dp,
+        rgba(50, 120, 145, 26) 0px 0px 6dp;
+
+      /* Gradually fade upper and lower glow */
+      mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 64) 5%,
+        #000000 15%,
+        #000000 85%,
+        rgba(0, 0, 0, 64) 95%,
+        transparent 100%
+      );
+    }
+
+    /* Subtle neutral inner highlight */
+    #slide-edge-core {
+      position: absolute;
+      left: 0.5px;
+      top: 0px;
+      width: 1px;
+      height: 100%;
+      decorator: linear-gradient(
+        to bottom,
+        transparent,
+        #6f9eae 35%,
+        #8eb8c7 50%,
+        #6f9eae 65%,
+        transparent
+      );
+      opacity: 0.35;
+    }
+
+    /* Floating rename bar directly above the horizontal divider */
+    #rename-bar {
+      position: absolute;
+      left: 16dp;
+      right: 18dp;
+      bottom: 52%;
+      height: 44dp;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      padding: 4dp 6dp 4dp 12dp;
+      border-radius: 18dp;
+      border: 0dp;
+      background-color: #071319;
+      z-index: 20;
+    }
+
+    #rename-bar.hidden {
+      visibility: hidden;
+      left: -2000dp;
+    }
+
+    #rename-input {
+      flex: 1 1 0px;
+      min-width: 0px;
+      height: 28dp;
+      margin: 0px;
+      padding: 0dp 4dp;
+      border: 0px;
+      background-color: transparent;
+      color: #e9f9ff;
+      font-size: 14dp;
+      line-height: 28dp;
+    }
+
+    /* Long, razor-thin, neutral half-panel horizontal separator */
+    #history-divider {
+      position: absolute;
+      left: 3%;
+      width: 94%;
+      top: 50%;
+      height: 1dp;
+      decorator: linear-gradient(
+        to right,
+        transparent 0%,
+        #12262f 7%,
+        #234756 22%,
+        #417284 41%,
+        #6c9eb0 50%,
+        #417284 59%,
+        #234756 78%,
+        #12262f 93%,
+        transparent 100%
+      ) border-box;
+    }
+
+    /* Scrollable chat history container starting at half panel */
+    #history-scroll {
+      position: absolute;
+      left: 14dp;
+      right: 16dp;
+      top: 51.5%;
+      bottom: 24dp;
+      overflow-y: scroll;
+      overflow-x: hidden;
+      box-sizing: border-box;
+    }
+
+    #history-list {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      padding-top: 4dp;
+      padding-bottom: 18dp;
+    }
+
+    /* Minimal history rows: no individual box or background */
+    .history-item {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      width: 100%;
+      box-sizing: border-box;
+      min-height: 44dp;
+      padding: 8dp 10dp 8dp 12dp;
+      margin-bottom: 8dp;
+      border: 0dp;
+      border-radius: 0dp;
+      background-color: transparent;
+    }
+
+    .history-item.active {
+      border: 0dp;
+      background-color: transparent;
+    }
+
+    .history-item.actions-open {
+      border: 0dp;
+      background-color: transparent;
+    }
+
+    .history-title {
+      flex: 1 1 0px;
+      min-width: 0px;
+      overflow: hidden;
+      white-space: nowrap;
+      font-size: 14dp;
+      line-height: 20dp;
+      color: #d8f1f8;
+    }
+
+    /* Crisp SVG chat status dot container */
+    .history-dot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 8dp;
+      height: 8dp;
+      min-width: 8dp;
+      border-radius: 4dp;
+      box-sizing: border-box;
+      background-color: transparent;
+      margin-right: 13dp;
+      flex: 0 0 auto;
+    }
+
+    .dot-svg {
+      display: block;
+      width: 8dp;
+      height: 8dp;
+    }
+
+    /* Active chat very subtle neutral glow */
+    .history-item.active .history-dot {
+      box-shadow:
+        rgba(120, 195, 215, 65) 0px 0px 3dp,
+        rgba(60, 135, 160, 28) 0px 0px 6dp;
+    }
+
+    .history-item.active .dot-svg {
+      opacity: 0.82;
+    }
+
+    /* Symbol-only row actions container (moved into long-pressed row) */
+    #history-row-actions {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      flex: 0 0 auto;
+      margin-left: 8dp;
+    }
+
+    /* Pure floating SVG icons: no circle background or border */
+    .icon-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 30dp;
+      height: 30dp;
+      border: 0dp;
+      background-color: transparent;
+      box-sizing: border-box;
+      flex: 0 0 auto;
+    }
+
+    .icon-btn.spacer {
+      margin-left: 6dp;
+    }
+
+    .icon-btn.danger {
+      border: 0dp;
+      background-color: transparent;
+    }
+
+    .icon-svg {
+      display: block;
+      width: 16dp;
+      height: 16dp;
+    }
+
+    /* Off-screen parking vault for pre-parsed inline SVG actions */
+    #icon-vault {
+      position: absolute;
+      left: -2000dp;
+      top: 0dp;
+      width: 80dp;
+      height: 40dp;
+      overflow: hidden;
+      visibility: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div id="slide-stage">
+    <div id="slide-panel" class="closed">
+      <div id="rename-bar" class="hidden">
+        <input id="rename-input" type="text" maxlength="80" />
+        <div id="rename-confirm" class="icon-btn spacer">
+          <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M5 13 L10 18 L19 7" fill="none" stroke="#8deeff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div id="rename-cancel" class="icon-btn danger spacer">
+          <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M6 6 L18 18 M18 6 L6 18" fill="none" stroke="#ff8d9b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+      </div>
+
+      <div id="history-divider"></div>
+
+      <div id="history-scroll">
+        <div id="history-list"></div>
+      </div>
+
+      <div id="icon-vault">
+        <div id="history-row-actions">
+          <div id="action-rename" class="icon-btn">
+            <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 20 L8.5 19 L19.2 8.3 C20.0 7.5 20.0 6.2 19.2 5.4 L18.6 4.8 C17.8 4.0 16.5 4.0 15.7 4.8 L5 15.5 Z" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M13.8 6.7 L17.3 10.2" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div id="action-delete" class="icon-btn danger spacer">
+            <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 7 H20" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" />
+              <path d="M9 7 V5 C9 4.2 9.7 3.5 10.5 3.5 H13.5 C14.3 3.5 15 4.2 15 5 V7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M6.5 7 L7.5 19.2 C7.6 20.2 8.4 21 9.4 21 H14.6 C15.6 21 16.4 20.2 16.5 19.2 L17.5 7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M10.2 11.2 V16.8 M13.8 11.2 V16.8" fill="none" stroke="#ff7e8d" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div id="slide-edge">
+        <div id="slide-edge-core"></div>
+      </div>
+    </div>
+  </div>
+</body>
+</rml>
