@@ -55,23 +55,20 @@ fragment {
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
 
-        // highp prevents fp16 overflow (>65504) on mobile GPUs for gradients longer than 255px.
         highp vec2 p = getUV0();
-        float mode = materialParams.gradParams.x;
+        highp float mode = materialParams.gradParams.x;
         highp float t = 0.0;
 
         if (mode < 0.5) {
-            // Mode 0: Linear gradient (gradGeom.xy = p0, gradGeom.zw = p1 - p0)
-            highp vec2 v = materialParams.gradGeom.zw;
-            highp float lenSq = dot(v, v);
-            t = lenSq > 0.000001 ? dot(p - materialParams.gradGeom.xy, v) / lenSq : 0.0;
+            // Mode 0: Linear gradient (gradGeom.xy = p0, gradGeom.zw = (p1 - p0) / dot(v, v) precomputed on CPU)
+            t = dot(p - materialParams.gradGeom.xy, materialParams.gradGeom.zw);
         } else if (mode < 1.5) {
             // Mode 1: Radial gradient (gradGeom.xy = center, gradGeom.zw = 1 / radius)
             t = length((p - materialParams.gradGeom.xy) * materialParams.gradGeom.zw);
         } else {
             // Mode 2: Conic gradient (gradGeom.xy = center, gradParams.w = angle rad)
             highp vec2 d = p - materialParams.gradGeom.xy;
-            highp float a = (dot(d, d) > 0.000001 ? atan(d.x, -d.y) : 0.0) - materialParams.gradParams.w;
+            highp float a = (abs(d.x) + abs(d.y) > 0.00001 ? atan(d.x, -d.y) : 0.0) - materialParams.gradParams.w;
             t = fract(a * 0.15915494309189535);
         }
 
@@ -79,8 +76,8 @@ fragment {
             ? fract((t - materialParams.stopRange.x) * materialParams.stopRange.y)
             : clamp(t, 0.0, 1.0);
 
-        highp float uTexel = (0.5 + u * 255.0) / 256.0;
-        vec4 premul = texture(materialParams_ramp, vec2(uTexel, 0.5)) * getColor();
+        highp vec2 rampUv = vec2((0.5 + u * 255.0) / 256.0, 0.5);
+        vec4 premul = texture(materialParams_ramp, rampUv) * getColor();
         float a = clamp(premul.a, 0.0, 1.0);
 
         if (materialParams.gradParams.y > 0.5) {
