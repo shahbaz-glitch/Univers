@@ -129,10 +129,10 @@ bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity) {
         return false;
     }
 
-    jni.activity_get_window   = env->GetMethodID(activity_cls, "getWindow", "()Landroid/view/Window;");
-    jni.window_get_decor_view = env->GetMethodID(window_cls, "getDecorView", "()Landroid/view/View;");
-    jni.view_get_height       = env->GetMethodID(view_cls, "getHeight", "()I");
-    jni.view_get_root_insets  = env->GetMethodID(view_cls, "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    jni.activity_get_window    = env->GetMethodID(activity_cls, "getWindow", "()Landroid/view/Window;");
+    jni.window_get_decor_view  = env->GetMethodID(window_cls, "getDecorView", "()Landroid/view/View;");
+    jni.view_get_height        = env->GetMethodID(view_cls, "getHeight", "()I");
+    jni.view_get_root_insets   = env->GetMethodID(view_cls, "getRootWindowInsets", "()Landroid/view/WindowInsets;");
     jni.view_get_visible_frame = env->GetMethodID(view_cls, "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V");
     ClearJniException(env);
 
@@ -149,13 +149,13 @@ bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity) {
         ClearJniException(env);
 
         if (wi_cls != nullptr && type_cls != nullptr && insets_cls != nullptr) {
-            jmethodID m_ime       = env->GetStaticMethodID(type_cls, "ime", "()I");
-            jmethodID m_status    = env->GetStaticMethodID(type_cls, "statusBars", "()I");
-            jmethodID m_cutout    = env->GetStaticMethodID(type_cls, "displayCutout", "()I");
-            jmethodID m_get       = env->GetMethodID(wi_cls, "getInsets", "(I)Landroid/graphics/Insets;");
-            jmethodID m_get_ign   = env->GetMethodID(wi_cls, "getInsetsIgnoringVisibility", "(I)Landroid/graphics/Insets;");
-            jfieldID f_top        = env->GetFieldID(insets_cls, "top", "I");
-            jfieldID f_bottom     = env->GetFieldID(insets_cls, "bottom", "I");
+            jmethodID m_ime     = env->GetStaticMethodID(type_cls, "ime", "()I");
+            jmethodID m_status  = env->GetStaticMethodID(type_cls, "statusBars", "()I");
+            jmethodID m_cutout  = env->GetStaticMethodID(type_cls, "displayCutout", "()I");
+            jmethodID m_get     = env->GetMethodID(wi_cls, "getInsets", "(I)Landroid/graphics/Insets;");
+            jmethodID m_get_ign = env->GetMethodID(wi_cls, "getInsetsIgnoringVisibility", "(I)Landroid/graphics/Insets;");
+            jfieldID f_top      = env->GetFieldID(insets_cls, "top", "I");
+            jfieldID f_bottom   = env->GetFieldID(insets_cls, "bottom", "I");
             ClearJniException(env);
 
             if (m_ime && m_status && m_cutout && m_get && f_top && f_bottom) {
@@ -370,10 +370,16 @@ public:
                 return true;
 
             case SDL_EVENT_TEXT_INPUT: {
+                if (event.text.text == nullptr || event.text.text[0] == '\0') {
+                    return true;
+                }
                 if (GetFocusedTextControl() == nullptr) {
                     return false;
                 }
                 FlushPendingBackspaces(win);
+                if (GetFocusedTextControl() == nullptr) {
+                    return false;
+                }
                 SDL_Event mutable_ev = event;
                 RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                 return true;
@@ -419,6 +425,9 @@ public:
                 }
 
                 FlushPendingBackspaces(win);
+                if (GetFocusedTextControl() == nullptr) {
+                    return false;
+                }
                 SDL_Event mutable_ev = event;
                 RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                 return true;
@@ -528,7 +537,11 @@ public:
                 focused->Blur();
             }
         }
-        StopAndroidTextInput(api::window());
+        // Blur() already invokes OnBlurEvent -> StopAndroidTextInput; avoid duplicate stop.
+        SDL_Window* win = api::window();
+        if (m_keyboard_active || (win != nullptr && SDL_TextInputActive(win))) {
+            StopAndroidTextInput(win);
+        }
     }
 
     void PollAndroidInsetsNow(bool snap_ime) {
@@ -609,9 +622,9 @@ private:
             return;
         }
 
-        constexpr Sint64 kTypeClassText           = 0x00000001;
-        constexpr Sint64 kTypeTextFlagMultiLine   = 0x00020000;
-        constexpr Sint64 kTypeTextFlagNoSuggest   = 0x00080000;
+        constexpr Sint64 kTypeClassText         = 0x00000001;
+        constexpr Sint64 kTypeTextFlagMultiLine = 0x00020000;
+        constexpr Sint64 kTypeTextFlagNoSuggest = 0x00080000;
 
         const bool ok =
             SDL_SetNumberProperty(m_text_input_props,
@@ -730,12 +743,9 @@ private:
         m_keyboard_active = false;
         m_has_input_area = false;
 
-        if (win != nullptr) {
-            SDL_ClearComposition(win);
-            if (SDL_TextInputActive(win)) {
-                if (!SDL_StopTextInput(win)) {
-                    SDL_ClearError();
-                }
+        if (win != nullptr && SDL_TextInputActive(win)) {
+            if (!SDL_StopTextInput(win)) {
+                SDL_ClearError();
             }
         }
     }
@@ -755,9 +765,11 @@ private:
         }
 
         RmlSDL::InputEventHandler(ctx, win, event);
-        if (control->GetValue().empty()) {
+
+        // Re-query after event dispatch in case a listener blurred/mutated focus.
+        control = GetFocusedTextControl();
+        if (control == nullptr || control->GetValue().empty()) {
             m_pending_backspaces = 0;
-            SDL_ClearComposition(win);
         }
     }
 
