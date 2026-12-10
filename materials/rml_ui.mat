@@ -12,6 +12,10 @@ material {
         {
             type : float2,
             name : translation
+        },
+        {
+            type : float,
+            name : toLinear
         }
     ],
     requires : [
@@ -45,7 +49,11 @@ fragment {
         vec4 tex = texture(materialParams_albedo, getUV0());
         vec4 premul = tex * getColor();
         float a = clamp(premul.a, 0.0, 1.0);
-        vec3 straight = a > 0.0001 ? clamp(premul.rgb / a, 0.0, 1.0) : vec3(0.0);
-        material.baseColor = vec4(srgbToLinear(straight) * a, a);
+        if (materialParams.toLinear > 0.5) {
+            vec3 straight = a > 0.0001 ? clamp(premul.rgb / a, 0.0, 1.0) : vec3(0.0);
+            material.baseColor = vec4(srgbToLinear(straight) * a, a);
+        } else {
+            material.baseColor = vec4(clamp(premul.rgb, 0.0, 1.0), a);
+        }
     }
 }
