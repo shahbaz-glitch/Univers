@@ -5,6 +5,7 @@
 #include <RmlUi/Core/Dictionary.h>
 #include <RmlUi/Core/FileInterface.h>
 #include <RmlUi/Core/RenderInterface.h>
+#include <RmlUi/Core/StyleTypes.h>
 #include <RmlUi/Core/Variant.h>
 
 #include <filament/Box.h>
@@ -57,10 +58,12 @@ static_assert(offsetof(Rml::Vertex, colour) == 8, "Unexpected Rml::Vertex::colou
 static_assert(offsetof(Rml::Vertex, tex_coord) == 12, "Unexpected Rml::Vertex::tex_coord offset");
 static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type");
 
-constexpr const char* kRmlUiMaterialPath     = "materials/rml_ui.filamat";
-constexpr const char* kRmlEffectMaterialPath = "materials/rml_effect.filamat";
+constexpr const char* kRmlUiMaterialPath       = "materials/rml_ui.filamat";
+constexpr const char* kRmlEffectMaterialPath   = "materials/rml_effect.filamat";
+constexpr const char* kRmlGradientMaterialPath = "materials/rml_gradient.filamat";
 
 constexpr uint32_t kMaxTextureDim        = 8192;
+constexpr uint32_t kGradientLutWidth     = 256;
 constexpr size_t kMaxBlendOrder          = 32767;
 constexpr size_t kFrameRingSize          = 3;
 constexpr uint64_t kResourceRetireFrames = 5;
@@ -147,6 +150,84 @@ filament::math::mat4f MakeRowMajorMat4(
     );
 }
 
+// Bakes an RmlUi premultiplied ColorStopList into a 256x1 RGBA8 lookup table.
+void BakeGradientLut(
+    const Rml::ColorStopList& stops,
+    bool repeating,
+    float& out_first_stop,
+    float& out_inv_span,
+    std::array<uint8_t, kGradientLutWidth * 4>& out_rgba) {
+    out_first_stop = 0.0f;
+    out_inv_span = 1.0f;
+
+    if (stops.empty()) {
+        out_rgba.fill(0);
+        return;
+    }
+
+    auto fill_solid = [&](Rml::ColourbPremultiplied c) {
+        for (uint32_t i = 0; i < kGradientLutWidth; ++i) {
+            out_rgba[i * 4 + 0] = c.red;
+            out_rgba[i * 4 + 1] = c.green;
+            out_rgba[i * 4 + 2] = c.blue;
+            out_rgba[i * 4 + 3] = c.alpha;
+        }
+    };
+
+    if (stops.size() == 1) {
+        fill_solid(stops[0].color);
+        return;
+    }
+
+    const float first_pos = stops.front().position.number;
+    const float last_pos  = stops.back().position.number;
+    const float span      = last_pos - first_pos;
+
+    float sample_min = 0.0f;
+    float sample_max = 1.0f;
+    if (repeating) {
+        if (span <= 1e-5f) {
+            fill_solid(stops.back().color);
+            return;
+        }
+        out_first_stop = first_pos;
+        out_inv_span   = 1.0f / span;
+        sample_min     = first_pos;
+        sample_max     = last_pos;
+    }
+
+    for (uint32_t i = 0; i < kGradientLutWidth; ++i) {
+        const float frac = static_cast<float>(i) / static_cast<float>(kGradientLutWidth - 1);
+        const float pos  = sample_min + frac * (sample_max - sample_min);
+
+        Rml::ColourbPremultiplied c{};
+        if (pos <= stops.front().position.number) {
+            c = stops.front().color;
+        } else if (pos >= stops.back().position.number) {
+            c = stops.back().color;
+        } else {
+            size_t idx = 0;
+            while (idx + 1 < stops.size() && stops[idx + 1].position.number < pos) {
+                ++idx;
+            }
+            const auto& a = stops[idx];
+            const auto& b = stops[std::min(idx + 1, stops.size() - 1)];
+            const float seg = b.position.number - a.position.number;
+            const float f   = seg > 1e-6f ? std::clamp((pos - a.position.number) / seg, 0.0f, 1.0f) : 1.0f;
+
+            c.red   = static_cast<Rml::byte>(std::lround(a.color.red   + (b.color.red   - a.color.red)   * f));
+            c.green = static_cast<Rml::byte>(std::lround(a.color.green + (b.color.green - a.color.green) * f));
+            c.blue  = static_cast<Rml::byte>(std::lround(a.color.blue  + (b.color.blue  - a.color.blue)  * f));
+            c.alpha = static_cast<Rml::byte>(std::lround(a.color.alpha + (b.color.alpha - a.color.alpha) * f));
+        }
+
+        out_rgba[i * 4 + 0] = c.red;
+        out_rgba[i * 4 + 1] = c.green;
+        out_rgba[i * 4 + 2] = c.blue;
+        out_rgba[i * 4 + 3] = c.alpha;
+    }
+}
+
 class FilamentRmlRenderInterface final : public Rml::RenderInterface {
 public:
     struct CompiledGeometry {
@@ -173,19 +254,32 @@ public:
         filament::Texture* mask_texture = nullptr;
     };
 
+    struct CompiledShader {
+        filament::Texture* ramp_texture = nullptr;
+        filament::math::float4 grad_geom{0.0f, 0.0f, 1.0f, 0.0f};
+        filament::math::float4 grad_params{0.0f, 0.0f, 0.0f, 0.0f};
+        filament::math::float4 stop_range{0.0f, 1.0f, 0.0f, 0.0f};
+    };
+
     enum class DrawKind {
         UiGeometry,
+        GradientGeometry,
         EffectQuad
     };
 
     struct DrawCommand {
         DrawKind kind = DrawKind::UiGeometry;
 
-        // UiGeometry fields
+        // UiGeometry & GradientGeometry fields
         CompiledGeometry* geometry = nullptr;
         filament::Texture* texture = nullptr;
         filament::math::mat4f transform{};
         Rml::Vector2f translation{0.0f, 0.0f};
+
+        // GradientGeometry fields
+        filament::math::float4 grad_geom{0.0f, 0.0f, 1.0f, 0.0f};
+        filament::math::float4 grad_params{0.0f, 0.0f, 0.0f, 0.0f};
+        filament::math::float4 stop_range{0.0f, 1.0f, 0.0f, 0.0f};
 
         // EffectQuad fields
         filament::Texture* mask_texture = nullptr;
@@ -281,14 +375,20 @@ public:
             return false;
         }
 
-        m_effect_material = LoadMaterialAsset(kRmlEffectMaterialPath);
-        m_clear_skybox = filament::Skybox::Builder()
+        m_effect_material   = LoadMaterialAsset(kRmlEffectMaterialPath);
+        m_gradient_material = LoadMaterialAsset(kRmlGradientMaterialPath);
+        m_clear_skybox      = filament::Skybox::Builder()
             .color({0.0f, 0.0f, 0.0f, 0.0f})
             .build(*m_engine);
+
         m_layers_supported = (m_effect_material != nullptr && m_clear_skybox != nullptr);
         if (!m_layers_supported) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "RmlFilament: rml_effect.filamat missing; offscreen layers disabled.");
+        }
+        if (m_gradient_material == nullptr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_gradient.filamat missing; CSS gradients disabled.");
         }
 
         m_white_texture = CreateTextureFromRGBA(kWhitePixel, 1, 1);
@@ -312,7 +412,7 @@ public:
             .build(*m_engine);
 
         m_ui_scene = m_engine->createScene();
-        m_ui_view = m_engine->createView();
+        m_ui_view  = m_engine->createView();
         m_ui_camera_entity = utils::EntityManager::get().create();
         m_ui_camera = !m_ui_camera_entity.isNull()
             ? m_engine->createCamera(m_ui_camera_entity)
@@ -374,6 +474,11 @@ public:
         DestroyAllLayerTargets();
         ForceFlushAllRetired();
 
+        for (CompiledShader* shader : m_live_shaders) {
+            delete shader;
+        }
+        m_live_shaders.clear();
+
         for (CompiledFilter* filter : m_live_filters) {
             delete filter;
         }
@@ -409,12 +514,14 @@ public:
             m_engine->destroy(m_white_texture);
             m_white_texture = nullptr;
         }
-
         if (m_clear_skybox != nullptr) {
             m_engine->destroy(m_clear_skybox);
             m_clear_skybox = nullptr;
         }
-
+        if (m_gradient_material != nullptr) {
+            m_engine->destroy(m_gradient_material);
+            m_gradient_material = nullptr;
+        }
         if (m_effect_material != nullptr) {
             m_engine->destroy(m_effect_material);
             m_effect_material = nullptr;
@@ -435,12 +542,10 @@ public:
             m_engine->destroy(m_ui_view);
             m_ui_view = nullptr;
         }
-
         if (m_color_grading != nullptr) {
             m_engine->destroy(m_color_grading);
             m_color_grading = nullptr;
         }
-
         if (m_ui_camera != nullptr) {
             m_engine->destroyCameraComponent(m_ui_camera_entity);
             m_ui_camera = nullptr;
@@ -449,7 +554,6 @@ public:
             utils::EntityManager::get().destroy(m_ui_camera_entity);
             m_ui_camera_entity = {};
         }
-
         if (m_ui_scene != nullptr) {
             m_engine->destroy(m_ui_scene);
             m_ui_scene = nullptr;
@@ -535,7 +639,6 @@ public:
         RetireStaleMaterialInstances(m_frame_slot);
         FlushReadyRetiredResources();
 
-        // Reset shared layer target reuse flags for the new frame
         for (LayerTarget& lt : m_layer_pool) {
             lt.in_use = false;
             lt.pinned_for_frame = false;
@@ -544,11 +647,12 @@ public:
         m_main_draws.clear();
         m_layer_records.clear();
         m_layer_stack.clear();
-        m_layer_stack.push_back(0); // Layer 0 = main UI screen
+        m_layer_stack.push_back(0);
         m_next_layer_handle = 1;
 
         m_solid_used_in_slot = 0;
         m_textured_used_in_slot = 0;
+        m_gradient_used_in_slot = 0;
         m_effect_used_in_slot = 0;
         m_active_pass_count[m_frame_slot] = 0;
 
@@ -617,7 +721,7 @@ public:
         }
 
         const uint32_t vertex_count = static_cast<uint32_t>(vertices.size());
-        const uint32_t index_count = static_cast<uint32_t>(indices.size());
+        const uint32_t index_count  = static_cast<uint32_t>(indices.size());
 
         filament::VertexBuffer* vb = filament::VertexBuffer::Builder()
             .vertexCount(vertex_count)
@@ -690,14 +794,8 @@ public:
             tex = candidate;
         }
 
-        if (m_scissor_enabled) {
-            const int x0 = std::clamp(m_scissor_region.Left(), 0, m_width);
-            const int y0 = std::clamp(m_scissor_region.Top(), 0, m_height);
-            const int x1 = std::clamp(m_scissor_region.Right(), 0, m_width);
-            const int y1 = std::clamp(m_scissor_region.Bottom(), 0, m_height);
-            if (x1 <= x0 || y1 <= y0) {
-                return;
-            }
+        if (IsScissorEmpty()) {
+            return;
         }
 
         DrawCommand cmd{};
@@ -709,12 +807,7 @@ public:
         cmd.scissor_enabled = m_scissor_enabled;
         cmd.scissor_region = m_scissor_region;
 
-        const Rml::LayerHandle active_layer = CurrentLayerHandle();
-        if (active_layer == 0) {
-            m_main_draws.push_back(cmd);
-        } else if (LayerRecord* rec = FindLayerRecord(active_layer)) {
-            rec->pending_draws.push_back(cmd);
-        }
+        PushDrawToActiveLayer(cmd);
     }
 
     void ReleaseGeometry(Rml::CompiledGeometryHandle geometry) override {
@@ -832,6 +925,125 @@ public:
 
     void SetTransform(const Rml::Matrix4f* transform) override {
         m_current_transform = ToFilamentMat4(transform);
+    }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — CSS Gradients (linear, radial, conic)
+    // -------------------------------------------------------------------------
+
+    Rml::CompiledShaderHandle CompileShader(
+        const Rml::String& name,
+        const Rml::Dictionary& parameters) override {
+        if (m_engine == nullptr || m_gradient_material == nullptr) {
+            return 0;
+        }
+
+        float mode = -1.0f;
+        filament::math::float4 geom{0.0f, 0.0f, 1.0f, 0.0f};
+        float angle = 0.0f;
+
+        if (name == "linear-gradient") {
+            mode = 0.0f;
+            const Rml::Vector2f p0 = Rml::Get(parameters, "p0", Rml::Vector2f(0.0f, 0.0f));
+            const Rml::Vector2f p1 = Rml::Get(parameters, "p1", Rml::Vector2f(0.0f, 1.0f));
+            geom = {p0.x, p0.y, p1.x - p0.x, p1.y - p0.y};
+        } else if (name == "radial-gradient") {
+            mode = 1.0f;
+            const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
+            const Rml::Vector2f radius = Rml::Get(parameters, "radius", Rml::Vector2f(1.0f, 1.0f));
+            geom = {
+                center.x,
+                center.y,
+                1.0f / std::max(std::fabs(radius.x), 1e-5f),
+                1.0f / std::max(std::fabs(radius.y), 1e-5f)
+            };
+        } else if (name == "conic-gradient") {
+            mode = 2.0f;
+            const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
+            angle = Rml::Get(parameters, "angle", 0.0f);
+            geom = {center.x, center.y, 0.0f, 0.0f};
+        } else {
+            return 0;
+        }
+
+        const bool repeating = Rml::Get(parameters, "repeating", false);
+        const Rml::ColorStopList stops = Rml::Get(parameters, "color_stop_list", Rml::ColorStopList());
+
+        float first_stop = 0.0f;
+        float inv_span = 1.0f;
+        std::array<uint8_t, kGradientLutWidth * 4> lut_rgba{};
+        BakeGradientLut(stops, repeating, first_stop, inv_span, lut_rgba);
+
+        filament::Texture* ramp_tex = CreateTextureFromRGBA(lut_rgba.data(), kGradientLutWidth, 1);
+        if (ramp_tex == nullptr) {
+            return 0;
+        }
+
+        auto* shader = new (std::nothrow) CompiledShader{};
+        if (shader == nullptr) {
+            m_engine->destroy(ramp_tex);
+            return 0;
+        }
+
+        shader->ramp_texture = ramp_tex;
+        shader->grad_geom    = geom;
+        shader->grad_params  = {mode, 0.0f, repeating ? 1.0f : 0.0f, angle};
+        shader->stop_range   = {first_stop, inv_span, 0.0f, 0.0f};
+
+        m_live_textures.insert(ramp_tex);
+        m_live_shaders.insert(shader);
+        return reinterpret_cast<Rml::CompiledShaderHandle>(shader);
+    }
+
+    void RenderShader(
+        Rml::CompiledShaderHandle shader_handle,
+        Rml::CompiledGeometryHandle geometry_handle,
+        Rml::Vector2f translation,
+        Rml::TextureHandle /*texture*/) override {
+        if (shader_handle == 0 || geometry_handle == 0 || m_gradient_material == nullptr) {
+            return;
+        }
+
+        auto* shader = reinterpret_cast<CompiledShader*>(shader_handle);
+        auto* geom   = reinterpret_cast<CompiledGeometry*>(geometry_handle);
+        if (m_live_shaders.find(shader) == m_live_shaders.end() ||
+            m_live_geometries.find(geom) == m_live_geometries.end() ||
+            shader->ramp_texture == nullptr ||
+            m_live_textures.find(shader->ramp_texture) == m_live_textures.end()) {
+            return;
+        }
+
+        if (IsScissorEmpty()) {
+            return;
+        }
+
+        DrawCommand cmd{};
+        cmd.kind            = DrawKind::GradientGeometry;
+        cmd.geometry        = geom;
+        cmd.texture         = shader->ramp_texture;
+        cmd.transform       = m_current_transform;
+        cmd.translation     = translation;
+        cmd.grad_geom       = shader->grad_geom;
+        cmd.grad_params     = shader->grad_params;
+        cmd.stop_range      = shader->stop_range;
+        cmd.scissor_enabled = m_scissor_enabled;
+        cmd.scissor_region  = m_scissor_region;
+
+        PushDrawToActiveLayer(cmd);
+    }
+
+    void ReleaseShader(Rml::CompiledShaderHandle shader_handle) override {
+        if (shader_handle == 0) {
+            return;
+        }
+        auto* shader = reinterpret_cast<CompiledShader*>(shader_handle);
+        if (m_live_shaders.erase(shader) > 0) {
+            if (shader->ramp_texture != nullptr && m_live_textures.erase(shader->ramp_texture) > 0) {
+                m_retired_textures.push_back(
+                    RetiredTexture{shader->ramp_texture, m_frame_counter + kResourceRetireFrames});
+            }
+            delete shader;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -958,7 +1170,6 @@ public:
             return 0;
         }
 
-        // Pin this target until end of frame so CompositeLayers can sample it safely.
         m_layer_pool[static_cast<size_t>(rec->target_index)].pinned_for_frame = true;
 
         auto* filter = new (std::nothrow) CompiledFilter{};
@@ -1210,9 +1421,7 @@ public:
 
         filament::Texture* final_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
 
-        // Composite final result into destination
         if (destination == 0) {
-            // Main view runs at end of frame, so pin final_tex until end of frame.
             m_layer_pool[static_cast<size_t>(cur_idx)].pinned_for_frame = true;
             if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
                 m_main_draws.clear();
@@ -1276,6 +1485,26 @@ public:
 
 private:
     static constexpr uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+
+    bool IsScissorEmpty() const {
+        if (!m_scissor_enabled) {
+            return false;
+        }
+        const int x0 = std::clamp(m_scissor_region.Left(), 0, m_width);
+        const int y0 = std::clamp(m_scissor_region.Top(), 0, m_height);
+        const int x1 = std::clamp(m_scissor_region.Right(), 0, m_width);
+        const int y1 = std::clamp(m_scissor_region.Bottom(), 0, m_height);
+        return x1 <= x0 || y1 <= y0;
+    }
+
+    void PushDrawToActiveLayer(const DrawCommand& cmd) {
+        const Rml::LayerHandle active_layer = CurrentLayerHandle();
+        if (active_layer == 0) {
+            m_main_draws.push_back(cmd);
+        } else if (LayerRecord* rec = FindLayerRecord(active_layer)) {
+            rec->pending_draws.push_back(cmd);
+        }
+    }
 
     filament::Material* LoadMaterialAsset(const char* path) {
         const std::vector<uint8_t> bytes = ReadSdlAssetBytes(path);
@@ -1495,8 +1724,6 @@ private:
             return nullptr;
         }
 
-        // Official Filament offscreen transparent RT setup:
-        // BlendMode::OPAQUE (no hidden intermediate FBO) + Skybox(0,0,0,0) GPU clear.
         node.scene->setSkybox(m_clear_skybox);
         node.view->setScene(node.scene);
         node.view->setCamera(node.camera);
@@ -1770,11 +1997,14 @@ private:
         const size_t draw_count = draws.size();
         size_t need_solid = 0;
         size_t need_textured = 0;
+        size_t need_gradient = 0;
         size_t need_effect = 0;
 
         for (const DrawCommand& cmd : draws) {
             if (cmd.kind == DrawKind::EffectQuad) {
                 ++need_effect;
+            } else if (cmd.kind == DrawKind::GradientGeometry) {
+                ++need_gradient;
             } else if (cmd.texture != nullptr) {
                 ++need_textured;
             } else {
@@ -1784,6 +2014,7 @@ private:
 
         if (!EnsureSolidPool(m_frame_slot, m_solid_used_in_slot + need_solid) ||
             !EnsureTexturedPool(m_frame_slot, m_textured_used_in_slot + need_textured) ||
+            !EnsureGradientPool(m_frame_slot, m_gradient_used_in_slot + need_gradient) ||
             !EnsureEffectPool(m_frame_slot, m_effect_used_in_slot + need_effect)) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: MaterialInstance pool allocation failed.");
@@ -1833,6 +2064,30 @@ private:
                 mi->setParameter("colorMatrix", cmd.color_matrix);
                 mi->setParameter("colorOffset", cmd.color_offset);
                 geom = &m_unit_quad;
+            } else if (cmd.kind == DrawKind::GradientGeometry) {
+                TexturedMiSlot& slot = m_gradient_mi_pools[m_frame_slot][m_gradient_used_in_slot++];
+                mi = slot.mi;
+
+                filament::Texture* ramp_t =
+                    (cmd.texture != nullptr && IsTextureAlive(cmd.texture))
+                        ? cmd.texture
+                        : m_white_texture;
+                if (slot.bound_texture != ramp_t) {
+                    mi->setParameter("ramp", ramp_t, m_sampler);
+                    slot.bound_texture = ramp_t;
+                }
+
+                filament::math::float4 params = cmd.grad_params;
+                params.y = is_main_view ? 1.0f : 0.0f;
+
+                mi->setParameter("transform", cmd.transform);
+                mi->setParameter(
+                    "translation",
+                    filament::math::float2{cmd.translation.x, cmd.translation.y});
+                mi->setParameter("gradGeom", cmd.grad_geom);
+                mi->setParameter("gradParams", params);
+                mi->setParameter("stopRange", cmd.stop_range);
+                geom = cmd.geometry;
             } else {
                 if (cmd.texture != nullptr) {
                     TexturedMiSlot& slot =
@@ -1927,7 +2182,6 @@ private:
         return tex;
     }
 
-    // Pure GPU render target texture — NO setImage() (strict Filament 2026 Usage compliance).
     filament::Texture* CreateRenderableTexture(uint32_t w, uint32_t h) {
         if (m_engine == nullptr ||
             w == 0 || h == 0 || w > kMaxTextureDim || h > kMaxTextureDim) {
@@ -2036,6 +2290,11 @@ private:
             }
             m_textured_mi_pools[s].clear();
 
+            for (TexturedMiSlot& entry : m_gradient_mi_pools[s]) {
+                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+            }
+            m_gradient_mi_pools[s].clear();
+
             DestroyEffectPool(s);
         }
     }
@@ -2057,13 +2316,18 @@ private:
             return;
         }
 
-        std::erase_if(m_textured_mi_pools[slot], [this](const TexturedMiSlot& entry) {
-            if (entry.bound_texture != nullptr && !IsTextureAlive(entry.bound_texture)) {
-                if (entry.mi != nullptr) m_engine->destroy(entry.mi);
-                return true;
-            }
-            return false;
-        });
+        auto retire_textured = [this](std::vector<TexturedMiSlot>& pool) {
+            std::erase_if(pool, [this](const TexturedMiSlot& entry) {
+                if (entry.bound_texture != nullptr && !IsTextureAlive(entry.bound_texture)) {
+                    if (entry.mi != nullptr) m_engine->destroy(entry.mi);
+                    return true;
+                }
+                return false;
+            });
+        };
+
+        retire_textured(m_textured_mi_pools[slot]);
+        retire_textured(m_gradient_mi_pools[slot]);
 
         std::erase_if(m_effect_mi_pools[slot], [this](const EffectMiSlot& entry) {
             const bool src_dead = entry.bound_source != nullptr && !IsTextureAlive(entry.bound_source);
@@ -2079,20 +2343,17 @@ private:
     bool IsTextureStillReferenced(const filament::Texture* tex) const {
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             for (const TexturedMiSlot& entry : m_textured_mi_pools[s]) {
-                if (entry.bound_texture == tex) {
-                    return true;
-                }
+                if (entry.bound_texture == tex) return true;
+            }
+            for (const TexturedMiSlot& entry : m_gradient_mi_pools[s]) {
+                if (entry.bound_texture == tex) return true;
             }
             for (const EffectMiSlot& entry : m_effect_mi_pools[s]) {
-                if (entry.bound_source == tex || entry.bound_mask == tex) {
-                    return true;
-                }
+                if (entry.bound_source == tex || entry.bound_mask == tex) return true;
             }
         }
         for (const RetiredRenderTarget& rrt : m_retired_render_targets) {
-            if (rrt.attached_tex == tex) {
-                return true;
-            }
+            if (rrt.attached_tex == tex) return true;
         }
         return false;
     }
@@ -2192,6 +2453,26 @@ private:
         return true;
     }
 
+    bool EnsureGradientPool(size_t slot, size_t count) {
+        if (count == 0) {
+            return true;
+        }
+        if (m_gradient_material == nullptr) {
+            return false;
+        }
+        auto& pool = m_gradient_mi_pools[slot];
+        if (pool.size() >= count) {
+            return true;
+        }
+        pool.reserve(count);
+        while (pool.size() < count) {
+            filament::MaterialInstance* mi = m_gradient_material->createInstance();
+            if (mi == nullptr) return false;
+            pool.push_back(TexturedMiSlot{mi, nullptr});
+        }
+        return true;
+    }
+
     bool EnsureEffectPool(size_t slot, size_t count) {
         if (count == 0) {
             return true;
@@ -2218,6 +2499,7 @@ private:
 
     filament::Material* m_material = nullptr;
     filament::Material* m_effect_material = nullptr;
+    filament::Material* m_gradient_material = nullptr;
     filament::Skybox* m_clear_skybox = nullptr;
     bool m_layers_supported = false;
 
@@ -2242,10 +2524,12 @@ private:
 
     std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_solid_mi_pools;
     std::array<std::vector<TexturedMiSlot>, kFrameRingSize> m_textured_mi_pools;
+    std::array<std::vector<TexturedMiSlot>, kFrameRingSize> m_gradient_mi_pools;
     std::array<std::vector<EffectMiSlot>, kFrameRingSize> m_effect_mi_pools;
 
     size_t m_solid_used_in_slot = 0;
     size_t m_textured_used_in_slot = 0;
+    size_t m_gradient_used_in_slot = 0;
     size_t m_effect_used_in_slot = 0;
 
     std::vector<DrawCommand> m_main_draws;
@@ -2256,6 +2540,7 @@ private:
     std::unordered_set<CompiledGeometry*> m_live_geometries;
     std::unordered_set<filament::Texture*> m_live_textures;
     std::unordered_set<CompiledFilter*> m_live_filters;
+    std::unordered_set<CompiledShader*> m_live_shaders;
 
     size_t m_frame_slot = 0;
     uint64_t m_frame_counter = 0;
