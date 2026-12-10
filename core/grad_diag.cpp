@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
 struct GradDiagService {
     uint32_t version = 1;
@@ -18,72 +19,6 @@ struct GradDiagService {
 };
 
 namespace {
-
-constexpr const char* kOverlayRml = R"RML(
-<rml>
-<head>
-<style>
-body {
-    position: fixed;
-    left: 0; top: 0; width: 100%; height: 100%;
-    z-index: 20000;
-    font-family: Roboto Flex;
-    color: #e6f7ff;
-}
-#gdiag-box {
-    position: fixed;
-    left: 4%; top: 44dp; width: 92%; height: 230dp;
-    background-color: rgba(8, 14, 18, 235);
-    border: 1dp #52d1ff;
-    border-radius: 10dp;
-    padding: 8dp;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-}
-#gdiag-log {
-    flex: 1;
-    overflow: hidden;
-    font-size: 9.5dp;
-    line-height: 12.5dp;
-    white-space: pre-wrap;
-    word-break: break-all;
-    color: #dff6ff;
-}
-#gdiag-actions {
-    display: flex;
-    flex-direction: row;
-    margin-top: 6dp;
-    height: 30dp;
-}
-.gdiag-btn {
-    flex: 1;
-    height: 30dp;
-    line-height: 30dp;
-    text-align: center;
-    font-size: 12dp;
-    border-radius: 6dp;
-    background-color: #1c3a47;
-    color: #ffffff;
-    margin-right: 6dp;
-}
-#gdiag-hide {
-    margin-right: 0;
-    background-color: #3a1f24;
-}
-</style>
-</head>
-<body>
-<div id="gdiag-box">
-    <div id="gdiag-log">Waiting for gradient data...</div>
-    <div id="gdiag-actions">
-        <div id="gdiag-copy" class="gdiag-btn">COPY</div>
-        <div id="gdiag-hide" class="gdiag-btn">HIDE</div>
-    </div>
-</div>
-</body>
-</rml>
-)RML";
 
 bool HitElement(Rml::Element* el, float x, float y) {
     if (el == nullptr || !el->IsVisible()) {
@@ -99,25 +34,20 @@ public:
     const char* name() const override { return "grad_diag"; }
 
     void onInit() override {
-        Rml::Context* ctx = api::rml();
-        if (ctx == nullptr) {
-            return;
-        }
-        m_doc = ctx->LoadDocumentFromMemory(kOverlayRml, "grad_diag.rml");
-        if (m_doc == nullptr) {
-            return;
-        }
-        m_log_el   = m_doc->GetElementById("gdiag-log");
-        m_copy_btn = m_doc->GetElementById("gdiag-copy");
-        m_hide_btn = m_doc->GetElementById("gdiag-hide");
-        m_doc->Show();
-        m_doc->PullToFront();
+        TryAttachToPanel();
     }
 
     void onUpdate(float /*dt*/) override {
+        if (m_box == nullptr) {
+            TryAttachToPanel();
+            if (m_box == nullptr) {
+                return;
+            }
+        }
         if (m_doc == nullptr || !m_doc->IsVisible() || m_log_el == nullptr) {
             return;
         }
+
         const Uint64 now = SDL_GetTicks();
         if (now - m_last_poll_ms < 250) {
             return;
@@ -142,11 +72,11 @@ public:
         if (Rml::ElementPtr tn = m_doc->CreateTextNode(m_last_report.c_str())) {
             m_log_el->AppendChild(std::move(tn));
         }
-        m_doc->PullToFront();
+        m_doc->UpdateDocument();
     }
 
     bool onEvent(const SDL_Event& event) override {
-        if (m_doc == nullptr || !m_doc->IsVisible()) {
+        if (m_doc == nullptr || !m_doc->IsVisible() || m_copy_btn == nullptr) {
             return false;
         }
 
@@ -159,21 +89,13 @@ public:
             const float x = event.tfinger.x * static_cast<float>(dims.x);
             const float y = event.tfinger.y * static_cast<float>(dims.y);
 
-            const bool on_copy = HitElement(m_copy_btn, x, y);
-            const bool on_hide = HitElement(m_hide_btn, x, y);
-            if (!on_copy && !on_hide) {
-                return false; // Let panel swipe & chat touch pass through freely
+            if (!HitElement(m_copy_btn, x, y)) {
+                return false;
             }
 
             if (event.type == SDL_EVENT_FINGER_UP) {
-                if (on_copy) {
-                    SDL_SetClipboardText(m_last_report.c_str());
-                    if (m_copy_btn != nullptr) {
-                        m_copy_btn->SetInnerRML("COPIED!");
-                    }
-                } else if (on_hide) {
-                    m_doc->Hide();
-                }
+                SDL_SetClipboardText(m_last_report.c_str());
+                m_copy_btn->SetInnerRML("COPIED!");
             }
             return true;
         }
@@ -181,20 +103,91 @@ public:
     }
 
     void onShutdown() override {
-        if (m_doc != nullptr) {
-            m_doc->Close();
-            m_doc = nullptr;
+        if (m_box != nullptr) {
+            if (Rml::Element* parent = m_box->GetParentNode()) {
+                parent->RemoveChild(m_box);
+            }
         }
+        m_doc = nullptr;
+        m_box = nullptr;
         m_log_el = nullptr;
         m_copy_btn = nullptr;
-        m_hide_btn = nullptr;
     }
 
 private:
+    void TryAttachToPanel() {
+        Rml::Context* ctx = api::rml();
+        if (ctx == nullptr) {
+            return;
+        }
+
+        const int count = ctx->GetNumDocuments();
+        for (int i = 0; i < count; ++i) {
+            Rml::ElementDocument* doc = ctx->GetDocument(i);
+            if (doc == nullptr) {
+                continue;
+            }
+            Rml::Element* stage = doc->GetElementById("slide-stage");
+            if (stage == nullptr) {
+                continue;
+            }
+
+            Rml::ElementPtr box = doc->CreateElement("div");
+            if (box == nullptr) {
+                return;
+            }
+            box->SetId("gdiag-box");
+            box->SetProperty("position", "absolute");
+            box->SetProperty("left", "4%");
+            box->SetProperty("top", "44dp");
+            box->SetProperty("width", "92%");
+            box->SetProperty("height", "240dp");
+            box->SetProperty("background-color", "rgba(8, 14, 18, 240)");
+            box->SetProperty("border-width", "1dp");
+            box->SetProperty("border-color", "#52d1ff");
+            box->SetProperty("border-radius", "10dp");
+            box->SetProperty("padding", "8dp");
+            box->SetProperty("box-sizing", "border-box");
+            box->SetProperty("display", "flex");
+            box->SetProperty("flex-direction", "column");
+            box->SetProperty("z-index", "20000");
+
+            Rml::ElementPtr log_el = doc->CreateElement("div");
+            log_el->SetProperty("flex", "1");
+            log_el->SetProperty("overflow", "hidden");
+            log_el->SetProperty("font-size", "9.5dp");
+            log_el->SetProperty("line-height", "12.5dp");
+            log_el->SetProperty("white-space", "pre-wrap");
+            log_el->SetProperty("word-break", "break-all");
+            log_el->SetProperty("color", "#dff6ff");
+
+            Rml::ElementPtr copy_btn = doc->CreateElement("div");
+            copy_btn->SetProperty("height", "32dp");
+            copy_btn->SetProperty("line-height", "32dp");
+            copy_btn->SetProperty("text-align", "center");
+            copy_btn->SetProperty("font-size", "12dp");
+            copy_btn->SetProperty("border-radius", "6dp");
+            copy_btn->SetProperty("background-color", "#1c3a47");
+            copy_btn->SetProperty("color", "#ffffff");
+            copy_btn->SetProperty("margin-top", "6dp");
+            copy_btn->SetInnerRML("COPY");
+
+            m_log_el = log_el.get();
+            m_copy_btn = copy_btn.get();
+            box->AppendChild(std::move(log_el));
+            box->AppendChild(std::move(copy_btn));
+
+            m_box = stage->AppendChild(std::move(box));
+            m_doc = doc;
+            doc->UpdateDocument();
+            return;
+        }
+    }
+
     Rml::ElementDocument* m_doc = nullptr;
+    Rml::Element* m_box = nullptr;
     Rml::Element* m_log_el = nullptr;
     Rml::Element* m_copy_btn = nullptr;
-    Rml::Element* m_hide_btn = nullptr;
     std::string m_last_report;
     Uint64 m_last_poll_ms = 0;
 };
