@@ -40,7 +40,10 @@ material {
 
 vertex {
     void materialVertex(inout MaterialVertexInputs material) {
-        vec4 pos = vec4(material.worldPosition.xy + materialParams.translation, 0.0, 1.0);
+        // RmlUi 6.3 evaluates gradients in untranslated element-local pixel space.
+        vec2 localPos = material.worldPosition.xy;
+        material.uv0 = localPos;
+        vec4 pos = vec4(localPos + materialParams.translation, 0.0, 1.0);
         material.worldPosition = materialParams.transform * pos;
     }
 }
@@ -55,7 +58,6 @@ fragment {
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
 
-        // RmlUi 6.3 provides local element pixel coordinates in uv0 for gradient shaders.
         vec2 p = getUV0();
         float mode = materialParams.gradParams.x;
         float t = 0.0;
@@ -79,7 +81,6 @@ fragment {
             ? fract((t - materialParams.stopRange.x) * materialParams.stopRange.y)
             : clamp(t, 0.0, 1.0);
 
-        // Map [0..1] to exact texel centers of the 256x1 LUT.
         float uTexel = (0.5 + u * 255.0) / 256.0;
         vec4 premul = texture(materialParams_ramp, vec2(uTexel, 0.5)) * getColor();
         float a = clamp(premul.a, 0.0, 1.0);
