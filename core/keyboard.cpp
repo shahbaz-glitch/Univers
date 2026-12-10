@@ -370,16 +370,13 @@ public:
                 return true;
 
             case SDL_EVENT_TEXT_INPUT: {
+                if (GetFocusedTextControl() == nullptr) {
+                    return false;
+                }
                 if (event.text.text == nullptr || event.text.text[0] == '\0') {
                     return true;
                 }
-                if (GetFocusedTextControl() == nullptr) {
-                    return false;
-                }
                 FlushPendingBackspaces(win);
-                if (GetFocusedTextControl() == nullptr) {
-                    return false;
-                }
                 SDL_Event mutable_ev = event;
                 RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                 return true;
@@ -425,9 +422,6 @@ public:
                 }
 
                 FlushPendingBackspaces(win);
-                if (GetFocusedTextControl() == nullptr) {
-                    return false;
-                }
                 SDL_Event mutable_ev = event;
                 RmlSDL::InputEventHandler(ctx, win, mutable_ev);
                 return true;
@@ -537,11 +531,7 @@ public:
                 focused->Blur();
             }
         }
-        // Blur() already invokes OnBlurEvent -> StopAndroidTextInput; avoid duplicate stop.
-        SDL_Window* win = api::window();
-        if (m_keyboard_active || (win != nullptr && SDL_TextInputActive(win))) {
-            StopAndroidTextInput(win);
-        }
+        StopAndroidTextInput(api::window());
     }
 
     void PollAndroidInsetsNow(bool snap_ime) {
@@ -740,12 +730,15 @@ private:
 
     void StopAndroidTextInput(SDL_Window* win) {
         ResetPendingBackspaces();
+        const bool was_active = m_keyboard_active;
         m_keyboard_active = false;
         m_has_input_area = false;
 
-        if (win != nullptr && SDL_TextInputActive(win)) {
-            if (!SDL_StopTextInput(win)) {
-                SDL_ClearError();
+        if (win != nullptr && (was_active || SDL_TextInputActive(win))) {
+            if (SDL_TextInputActive(win)) {
+                if (!SDL_StopTextInput(win)) {
+                    SDL_ClearError();
+                }
             }
         }
     }
@@ -766,7 +759,6 @@ private:
 
         RmlSDL::InputEventHandler(ctx, win, event);
 
-        // Re-query after event dispatch in case a listener blurred/mutated focus.
         control = GetFocusedTextControl();
         if (control == nullptr || control->GetValue().empty()) {
             m_pending_backspaces = 0;
