@@ -228,6 +228,7 @@ public:
         m_ui_view->setPostProcessingEnabled(false);
         m_ui_view->setShadowingEnabled(false);
         m_ui_view->setFrustumCullingEnabled(false);
+        m_ui_view->setScreenSpaceRefractionEnabled(false);
         m_ui_view->setAntiAliasing(filament::View::AntiAliasing::NONE);
         m_ui_view->setDithering(filament::View::Dithering::NONE);
 
@@ -333,7 +334,6 @@ public:
             RetireStaleTexturedMaterialInstances(s);
         }
 
-        // Destroy all excess MaterialInstances before flushing retired textures
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             auto& solid = m_solid_mi_pools[s];
             while (solid.size() > kLowMemoryPoolFloor) {
@@ -376,118 +376,47 @@ public:
         }
     }
 
-    void BeginFrame() {
+    // Must run strictly BEFORE filament::Renderer::beginFrame() so all
+    // Texture::setImage, VertexBuffer, MaterialInstance, and RenderableManager
+    // mutations are committed cleanly before the render pass starts.
+    void PrepareFrame(Rml::Context* ctx) {
+        if (m_engine == nullptr || ctx == nullptr) {
+            return;
+        }
+
         DetachActiveRenderableFromScene();
 
-        ++m_frame_counter;
-        m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
+        // Only rotate the ring and advance GPU retirement when the previous
+        // prepared frame was actually submitted via beginFrame()/endFrame().
+        if (m_rendered_since_prep) {
+            ++m_frame_counter;
+            m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
+            m_rendered_since_prep = false;
+        }
 
-        // 1. Destroy the 3-frame-old Renderable first
+        // 1. Destroy the recycled slot's Renderable first
         DestroyRenderableSlot(m_frame_slot);
 
         // 2. Destroy any MaterialInstance in this slot still referencing a released texture
         RetireStaleTexturedMaterialInstances(m_frame_slot);
 
-        // 3. Only destroy retired geometries/textures after >= 5 frames AND 0 MaterialInstance refs
+        // 3. Only destroy retired geometries/textures after >= 5 submitted frames AND 0 MI refs
         FlushReadyRetiredResources();
 
         m_draw_commands.clear();
         m_scissor_enabled = false;
         m_scissor_region = {};
         m_current_transform = filament::math::mat4f();
+
+        ctx->Update();
+        ctx->Render();
+
+        BuildFrameRenderable();
     }
 
-    void EndFrame() {
-        if (m_engine == nullptr || m_material == nullptr || m_draw_commands.empty()) {
-            return;
-        }
-
-        const size_t draw_count = m_draw_commands.size();
-        size_t solid_needed = 0;
-        size_t textured_needed = 0;
-        for (const DrawCommand& cmd : m_draw_commands) {
-            if (cmd.texture != nullptr) {
-                ++textured_needed;
-            } else {
-                ++solid_needed;
-            }
-        }
-
-        if (!EnsureSolidPool(m_frame_slot, solid_needed) ||
-            !EnsureTexturedPool(m_frame_slot, textured_needed)) {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "RmlFilament: MaterialInstance pool allocation failed.");
-            return;
-        }
-
-        filament::RenderableManager::Builder builder(draw_count);
-        builder.boundingBox({{-1e6f, -1e6f, -1e6f}, {1e6f, 1e6f, 1e6f}})
-               .culling(false)
-               .receiveShadows(false)
-               .castShadows(false)
-               .priority(4);
-
-        size_t solid_idx = 0;
-        size_t textured_idx = 0;
-
-        for (size_t i = 0; i < draw_count; ++i) {
-            const DrawCommand& cmd = m_draw_commands[i];
-            filament::MaterialInstance* mi = nullptr;
-
-            if (cmd.texture != nullptr) {
-                TexturedMiSlot& slot = m_textured_mi_pools[m_frame_slot][textured_idx++];
-                mi = slot.mi;
-                if (slot.bound_texture != cmd.texture) {
-                    mi->setParameter("albedo", cmd.texture, m_sampler);
-                    slot.bound_texture = cmd.texture;
-                }
-            } else {
-                mi = m_solid_mi_pools[m_frame_slot][solid_idx++];
-            }
-
-            mi->setParameter("transform", cmd.transform);
-            mi->setParameter(
-                "translation",
-                filament::math::float2{cmd.translation.x, cmd.translation.y});
-
-            if (cmd.scissor_enabled) {
-                const int x0 = std::clamp(cmd.scissor_region.Left(), 0, m_width);
-                const int y0 = std::clamp(cmd.scissor_region.Top(), 0, m_height);
-                const int x1 = std::clamp(cmd.scissor_region.Right(), 0, m_width);
-                const int y1 = std::clamp(cmd.scissor_region.Bottom(), 0, m_height);
-                const uint32_t w = static_cast<uint32_t>(std::max(0, x1 - x0));
-                const uint32_t h = static_cast<uint32_t>(std::max(0, y1 - y0));
-                const uint32_t filament_bottom = static_cast<uint32_t>(m_height - y1);
-                mi->setScissor(static_cast<uint32_t>(x0), filament_bottom, w, h);
-            } else {
-                mi->unsetScissor();
-            }
-
-            const uint16_t order = static_cast<uint16_t>(std::min<size_t>(i, kMaxBlendOrder));
-            builder.geometry(
-                i,
-                filament::RenderableManager::PrimitiveType::TRIANGLES,
-                cmd.geometry->vb,
-                cmd.geometry->ib,
-                0,
-                cmd.geometry->index_count);
-            builder.material(i, mi);
-            builder.blendOrder(i, order);
-            builder.globalBlendOrderEnabled(i, true);
-        }
-
-        if (builder.build(*m_engine, m_ui_renderables[m_frame_slot]) ==
-            filament::RenderableManager::Builder::Result::Success) {
-            m_renderable_built[m_frame_slot] = true;
-            m_ui_scene->addEntity(m_ui_renderables[m_frame_slot]);
-            m_in_scene_slot = static_cast<int>(m_frame_slot);
-        } else {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "RmlFilament: RenderableManager::Builder::build failed.");
-        }
-    }
-
+    // Must ONLY call renderer->render(view) — zero engine/resource mutations inside beginFrame().
     void Render(filament::Renderer* renderer) {
+        m_rendered_since_prep = true;
         if (renderer != nullptr && m_ui_view != nullptr && m_in_scene_slot >= 0) {
             renderer->render(m_ui_view);
         }
@@ -657,6 +586,7 @@ public:
             return 0;
         }
 
+        // Premultiply RGB by Alpha to match RmlUi 6.3 and Filament transparent blending.
         const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
         for (size_t i = 0; i < pixel_count; ++i) {
             uint8_t* p = pixels + i * 4;
@@ -736,6 +666,96 @@ public:
 private:
     static constexpr uint8_t kWhitePixel[4] = {255, 255, 255, 255};
 
+    void BuildFrameRenderable() {
+        if (m_engine == nullptr || m_material == nullptr || m_draw_commands.empty()) {
+            return;
+        }
+
+        const size_t draw_count = m_draw_commands.size();
+        size_t solid_needed = 0;
+        size_t textured_needed = 0;
+        for (const DrawCommand& cmd : m_draw_commands) {
+            if (cmd.texture != nullptr) {
+                ++textured_needed;
+            } else {
+                ++solid_needed;
+            }
+        }
+
+        if (!EnsureSolidPool(m_frame_slot, solid_needed) ||
+            !EnsureTexturedPool(m_frame_slot, textured_needed)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: MaterialInstance pool allocation failed.");
+            return;
+        }
+
+        filament::RenderableManager::Builder builder(draw_count);
+        builder.boundingBox({{-1e6f, -1e6f, -1e6f}, {1e6f, 1e6f, 1e6f}})
+               .culling(false)
+               .receiveShadows(false)
+               .castShadows(false)
+               .priority(4);
+
+        size_t solid_idx = 0;
+        size_t textured_idx = 0;
+
+        for (size_t i = 0; i < draw_count; ++i) {
+            const DrawCommand& cmd = m_draw_commands[i];
+            filament::MaterialInstance* mi = nullptr;
+
+            if (cmd.texture != nullptr) {
+                TexturedMiSlot& slot = m_textured_mi_pools[m_frame_slot][textured_idx++];
+                mi = slot.mi;
+                if (slot.bound_texture != cmd.texture) {
+                    mi->setParameter("albedo", cmd.texture, m_sampler);
+                    slot.bound_texture = cmd.texture;
+                }
+            } else {
+                mi = m_solid_mi_pools[m_frame_slot][solid_idx++];
+            }
+
+            mi->setParameter("transform", cmd.transform);
+            mi->setParameter(
+                "translation",
+                filament::math::float2{cmd.translation.x, cmd.translation.y});
+
+            if (cmd.scissor_enabled) {
+                const int x0 = std::clamp(cmd.scissor_region.Left(), 0, m_width);
+                const int y0 = std::clamp(cmd.scissor_region.Top(), 0, m_height);
+                const int x1 = std::clamp(cmd.scissor_region.Right(), 0, m_width);
+                const int y1 = std::clamp(cmd.scissor_region.Bottom(), 0, m_height);
+                const uint32_t w = static_cast<uint32_t>(std::max(0, x1 - x0));
+                const uint32_t h = static_cast<uint32_t>(std::max(0, y1 - y0));
+                const uint32_t filament_bottom = static_cast<uint32_t>(m_height - y1);
+                mi->setScissor(static_cast<uint32_t>(x0), filament_bottom, w, h);
+            } else {
+                mi->unsetScissor();
+            }
+
+            const uint16_t order = static_cast<uint16_t>(std::min<size_t>(i, kMaxBlendOrder));
+            builder.geometry(
+                i,
+                filament::RenderableManager::PrimitiveType::TRIANGLES,
+                cmd.geometry->vb,
+                cmd.geometry->ib,
+                0,
+                cmd.geometry->index_count);
+            builder.material(i, mi);
+            builder.blendOrder(i, order);
+            builder.globalBlendOrderEnabled(i, true);
+        }
+
+        if (builder.build(*m_engine, m_ui_renderables[m_frame_slot]) ==
+            filament::RenderableManager::Builder::Result::Success) {
+            m_renderable_built[m_frame_slot] = true;
+            m_ui_scene->addEntity(m_ui_renderables[m_frame_slot]);
+            m_in_scene_slot = static_cast<int>(m_frame_slot);
+        } else {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: RenderableManager::Builder::build failed.");
+        }
+    }
+
     filament::Texture* CreateTextureFromRGBA(const uint8_t* rgba, uint32_t w, uint32_t h) {
         if (m_engine == nullptr || rgba == nullptr ||
             w == 0 || h == 0 || w > kMaxTextureDim || h > kMaxTextureDim) {
@@ -791,9 +811,6 @@ private:
         m_renderable_built[slot] = false;
     }
 
-    // Destroys any MaterialInstance in `slot` whose bound_texture was released,
-    // guaranteeing no DescriptorSet holds a dangling FTexture handle when the
-    // texture is later destroyed.
     void RetireStaleTexturedMaterialInstances(size_t slot) {
         if (m_engine == nullptr) {
             return;
@@ -933,6 +950,7 @@ private:
 
     size_t m_frame_slot = 0;
     uint64_t m_frame_counter = 0;
+    bool m_rendered_since_prep = true;
     std::vector<RetiredGeometry> m_retired_geometries;
     std::vector<RetiredTexture> m_retired_textures;
 
@@ -941,8 +959,12 @@ private:
     filament::math::mat4f m_current_transform{};
 };
 
+FilamentRmlRenderInterface* g_active_renderer = nullptr;
+
 // -----------------------------------------------------------------------------
-// Independent Module Registration (InitPriority = -10, RenderLayer = 1000)
+// Module 1: Renderer Host (InitPriority = -10, RenderLayer = 1000)
+// Initializes BEFORE RmlUi (0), shuts down AFTER RmlUi (0), and ONLY submits
+// renderer->render(view) inside beginFrame()/endFrame().
 // -----------------------------------------------------------------------------
 
 class RmlRendererModule final : public api::Module {
@@ -966,6 +988,7 @@ public:
         }
 
         m_renderer = std::move(renderer);
+        g_active_renderer = m_renderer.get();
         Rml::SetRenderInterface(m_renderer.get());
     }
 
@@ -976,20 +999,9 @@ public:
     }
 
     void onRender(filament::Renderer* renderer) override {
-        if (m_renderer == nullptr || renderer == nullptr) {
-            return;
+        if (m_renderer != nullptr && renderer != nullptr) {
+            m_renderer->Render(renderer);
         }
-
-        Rml::Context* ctx = api::rml();
-        if (ctx == nullptr) {
-            return;
-        }
-
-        m_renderer->BeginFrame();
-        ctx->Update();
-        ctx->Render();
-        m_renderer->EndFrame();
-        m_renderer->Render(renderer);
     }
 
     void onLowMemory() override {
@@ -999,6 +1011,7 @@ public:
     }
 
     void onShutdown() override {
+        g_active_renderer = nullptr;
         if (m_renderer != nullptr) {
             if (Rml::GetRenderInterface() == m_renderer.get()) {
                 Rml::SetRenderInterface(nullptr);
@@ -1012,6 +1025,29 @@ private:
     std::unique_ptr<FilamentRmlRenderInterface> m_renderer;
 };
 
+// -----------------------------------------------------------------------------
+// Module 2: Pre-beginFrame UI Frame Prep (InitPriority = 9000, RenderLayer = 999)
+// Runs onUpdate() LAST (after keyboard, chat, selection, panel, and 3D HUDs)
+// and strictly BEFORE filament::Renderer::beginFrame().
+// -----------------------------------------------------------------------------
+
+class RmlFramePrepModule final : public api::Module {
+public:
+    const char* name() const override { return "rml_frame_prep"; }
+
+    void onUpdate(float /*dt*/) override {
+        if (g_active_renderer == nullptr) {
+            return;
+        }
+        Rml::Context* ctx = api::rml();
+        if (ctx == nullptr) {
+            return;
+        }
+        g_active_renderer->PrepareFrame(ctx);
+    }
+};
+
 } // namespace
 
 REGISTER_MODULE_EX(RmlRendererModule, -10, 1000)
+REGISTER_MODULE_EX(RmlFramePrepModule, 9000, 999)
