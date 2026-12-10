@@ -1,12 +1,6 @@
 #include <SDL3/SDL.h>
 
-#include <RmlUi/Core/Context.h>
-#include <RmlUi/Core/Core.h>
-#include <RmlUi/Core/Dictionary.h>
-#include <RmlUi/Core/FileInterface.h>
-#include <RmlUi/Core/RenderInterface.h>
-#include <RmlUi/Core/StyleTypes.h>
-#include <RmlUi/Core/Variant.h>
+#include <RmlUi/Core.h>
 
 #include <filament/Box.h>
 #include <filament/Camera.h>
@@ -48,6 +42,7 @@
 #include <memory>
 #include <new>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -62,11 +57,14 @@ constexpr const char* kRmlUiMaterialPath       = "materials/rml_ui.filamat";
 constexpr const char* kRmlEffectMaterialPath   = "materials/rml_effect.filamat";
 constexpr const char* kRmlGradientMaterialPath = "materials/rml_gradient.filamat";
 
-constexpr uint32_t kMaxTextureDim        = 8192;
-constexpr uint32_t kGradientLutWidth     = 256;
-constexpr size_t kMaxBlendOrder          = 32767;
-constexpr size_t kFrameRingSize          = 3;
-constexpr uint64_t kResourceRetireFrames = 5;
+constexpr uint32_t kMaxTextureDim          = 8192;
+constexpr uint32_t kGradientLutWidth       = 256;
+constexpr size_t kMaxBlendOrder            = 32767;
+constexpr size_t kFrameRingSize            = 3;
+constexpr uint64_t kResourceRetireFrames   = 5;
+constexpr size_t kMaxFullResLayerTargets   = 8;
+constexpr size_t kMaxHalfResLayerTargets   = 4;
+constexpr uint32_t kIdleLayerReclaimFrames = 180;
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -150,7 +148,6 @@ filament::math::mat4f MakeRowMajorMat4(
     );
 }
 
-// Bakes an RmlUi premultiplied ColorStopList into a 256x1 RGBA8 lookup table.
 void BakeGradientLut(
     const Rml::ColorStopList& stops,
     bool repeating,
@@ -313,8 +310,8 @@ public:
         filament::RenderTarget* render_target = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
-        bool in_use = false;
-        bool pinned_for_frame = false;
+        int owner_refs = 0;
+        bool pinned_until_main_view = false;
     };
 
     struct OffscreenPassNode {
@@ -471,6 +468,7 @@ public:
         }
 
         DestroyAllMaterialInstancePools();
+        InvalidateMaskFilterReferences();
         DestroyAllLayerTargets();
         ForceFlushAllRetired();
 
@@ -560,8 +558,12 @@ public:
         }
 
         m_main_draws.clear();
+        m_clip_content_draws.clear();
         m_layer_records.clear();
         m_layer_stack.clear();
+        m_clip_mask_enabled = false;
+        m_clip_mask_inverted = false;
+        m_clip_mask_target_idx = -1;
         m_layers_supported = false;
         m_engine = nullptr;
     }
@@ -580,11 +582,15 @@ public:
         }
 
         DestroyAllMaterialInstancePools();
+        InvalidateMaskFilterReferences();
         DestroyAllLayerTargets();
         ForceFlushAllRetired();
 
         m_main_draws.clear();
         m_main_draws.shrink_to_fit();
+        m_clip_content_draws.clear();
+        m_clip_content_draws.shrink_to_fit();
+        m_idle_layer_frames = 0;
     }
 
     void Resize(int width, int height) {
@@ -603,7 +609,9 @@ public:
                 ClearOffscreenPassRenderables(s);
                 DestroyEffectPool(s);
             }
+            InvalidateMaskFilterReferences();
             DestroyAllLayerTargets();
+            m_idle_layer_frames = 0;
         }
 
         if (m_ui_view != nullptr) {
@@ -639,12 +647,28 @@ public:
         RetireStaleMaterialInstances(m_frame_slot);
         FlushReadyRetiredResources();
 
+        // Unpin previous frame's main-view pins; owner_refs of long-lived masks stay intact.
         for (LayerTarget& lt : m_layer_pool) {
-            lt.in_use = false;
-            lt.pinned_for_frame = false;
+            lt.pinned_until_main_view = false;
         }
 
+        // Non-blocking VRAM reclamation when offscreen layers stay idle.
+        if (!m_used_layers_this_frame && !m_layer_pool.empty()) {
+            if (++m_idle_layer_frames >= kIdleLayerReclaimFrames) {
+                TryReclaimIdleLayerTargets();
+            }
+        } else {
+            m_idle_layer_frames = 0;
+        }
+        m_used_layers_this_frame = false;
+
         m_main_draws.clear();
+        m_clip_content_draws.clear();
+        m_clip_content_layer = 0;
+        m_clip_mask_enabled = false;
+        m_clip_mask_inverted = false;
+        m_clip_mask_target_idx = -1;
+
         m_layer_records.clear();
         m_layer_stack.clear();
         m_layer_stack.push_back(0);
@@ -662,6 +686,24 @@ public:
 
         ctx->Update();
         ctx->Render();
+
+        // Finalize any open clip-mask state and release per-frame layer refs cleanly.
+        FlushPendingClipContent();
+        if (m_clip_mask_target_idx >= 0) {
+            ReleaseTargetRef(m_clip_mask_target_idx);
+            m_clip_mask_target_idx = -1;
+        }
+        m_clip_mask_enabled = false;
+        m_clip_mask_inverted = false;
+
+        for (LayerRecord& rec : m_layer_records) {
+            if (rec.target_index >= 0) {
+                ReleaseTargetRef(rec.target_index);
+                rec.target_index = -1;
+            }
+        }
+        m_layer_records.clear();
+        m_layer_stack.clear();
 
         BuildMainRenderable();
 
@@ -928,7 +970,119 @@ public:
     }
 
     // -------------------------------------------------------------------------
-    // Rml::RenderInterface — CSS Gradients (linear, radial, conic)
+    // Rml::RenderInterface — Clip Mask (Set, SetInverse, Intersect)
+    // -------------------------------------------------------------------------
+
+    void EnableClipMask(bool enable) override {
+        if (!m_layers_supported || m_engine == nullptr) {
+            return;
+        }
+        if (enable == m_clip_mask_enabled) {
+            return;
+        }
+        if (!enable) {
+            FlushPendingClipContent();
+        }
+        m_clip_mask_enabled = enable;
+    }
+
+    void RenderToClipMask(
+        Rml::ClipMaskOperation operation,
+        Rml::CompiledGeometryHandle geometry,
+        Rml::Vector2f translation) override {
+        if (!m_layers_supported || m_engine == nullptr || geometry == 0) {
+            return;
+        }
+
+        auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
+        if (m_live_geometries.find(geom) == m_live_geometries.end()) {
+            return;
+        }
+
+        FlushPendingClipContent();
+
+        DrawCommand geom_cmd{};
+        geom_cmd.kind = DrawKind::UiGeometry;
+        geom_cmd.geometry = geom;
+        geom_cmd.texture = nullptr;
+        geom_cmd.transform = m_current_transform;
+        geom_cmd.translation = translation;
+        geom_cmd.scissor_enabled = m_scissor_enabled;
+        geom_cmd.scissor_region = m_scissor_region;
+
+        const uint32_t uw = static_cast<uint32_t>(m_width);
+        const uint32_t uh = static_cast<uint32_t>(m_height);
+
+        if (operation == Rml::ClipMaskOperation::Set ||
+            operation == Rml::ClipMaskOperation::SetInverse ||
+            m_clip_mask_target_idx < 0) {
+            const int new_mask_idx = AcquireLayerTarget(uw, uh);
+            if (new_mask_idx < 0) {
+                return;
+            }
+            std::vector<DrawCommand> draws;
+            draws.push_back(geom_cmd);
+            if (!EmitOffscreenPass(
+                    m_layer_pool[static_cast<size_t>(new_mask_idx)].render_target,
+                    m_width, m_height, draws)) {
+                ReleaseTargetRef(new_mask_idx);
+                return;
+            }
+            if (m_clip_mask_target_idx >= 0) {
+                ReleaseTargetRef(m_clip_mask_target_idx);
+            }
+            m_clip_mask_target_idx = new_mask_idx;
+            m_clip_mask_inverted = (operation == Rml::ClipMaskOperation::SetInverse);
+            return;
+        }
+
+        // ClipMaskOperation::Intersect
+        const int geom_idx = AcquireLayerTarget(uw, uh);
+        if (geom_idx < 0) {
+            return;
+        }
+        {
+            std::vector<DrawCommand> draws;
+            draws.push_back(geom_cmd);
+            if (!EmitOffscreenPass(
+                    m_layer_pool[static_cast<size_t>(geom_idx)].render_target,
+                    m_width, m_height, draws)) {
+                ReleaseTargetRef(geom_idx);
+                return;
+            }
+        }
+
+        const int combined_idx = AcquireLayerTarget(uw, uh);
+        if (combined_idx < 0) {
+            ReleaseTargetRef(geom_idx);
+            return;
+        }
+        {
+            std::vector<DrawCommand> draws;
+            draws.push_back(MakeMaskEffectCommand(
+                m_layer_pool[static_cast<size_t>(geom_idx)].texture,
+                m_layer_pool[static_cast<size_t>(m_clip_mask_target_idx)].texture,
+                static_cast<float>(m_width),
+                static_cast<float>(m_height),
+                false,
+                m_clip_mask_inverted));
+            if (!EmitOffscreenPass(
+                    m_layer_pool[static_cast<size_t>(combined_idx)].render_target,
+                    m_width, m_height, draws)) {
+                ReleaseTargetRef(geom_idx);
+                ReleaseTargetRef(combined_idx);
+                return;
+            }
+        }
+
+        ReleaseTargetRef(geom_idx);
+        ReleaseTargetRef(m_clip_mask_target_idx);
+        m_clip_mask_target_idx = combined_idx;
+        m_clip_mask_inverted = false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — CSS Gradients (linear, radial, conic + repeating)
     // -------------------------------------------------------------------------
 
     Rml::CompiledShaderHandle CompileShader(
@@ -939,16 +1093,19 @@ public:
         }
 
         float mode = -1.0f;
+        bool repeating = Rml::Get(parameters, "repeating", false);
         filament::math::float4 geom{0.0f, 0.0f, 1.0f, 0.0f};
         float angle = 0.0f;
 
-        if (name == "linear-gradient") {
+        if (name == "linear-gradient" || name == "repeating-linear-gradient") {
             mode = 0.0f;
+            if (name == "repeating-linear-gradient") repeating = true;
             const Rml::Vector2f p0 = Rml::Get(parameters, "p0", Rml::Vector2f(0.0f, 0.0f));
             const Rml::Vector2f p1 = Rml::Get(parameters, "p1", Rml::Vector2f(0.0f, 1.0f));
             geom = {p0.x, p0.y, p1.x - p0.x, p1.y - p0.y};
-        } else if (name == "radial-gradient") {
+        } else if (name == "radial-gradient" || name == "repeating-radial-gradient") {
             mode = 1.0f;
+            if (name == "repeating-radial-gradient") repeating = true;
             const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
             const Rml::Vector2f radius = Rml::Get(parameters, "radius", Rml::Vector2f(1.0f, 1.0f));
             geom = {
@@ -957,8 +1114,9 @@ public:
                 1.0f / std::max(std::fabs(radius.x), 1e-5f),
                 1.0f / std::max(std::fabs(radius.y), 1e-5f)
             };
-        } else if (name == "conic-gradient") {
+        } else if (name == "conic-gradient" || name == "repeating-conic-gradient") {
             mode = 2.0f;
+            if (name == "repeating-conic-gradient") repeating = true;
             const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
             angle = Rml::Get(parameters, "angle", 0.0f);
             geom = {center.x, center.y, 0.0f, 0.0f};
@@ -966,8 +1124,8 @@ public:
             return 0;
         }
 
-        const bool repeating = Rml::Get(parameters, "repeating", false);
-        const Rml::ColorStopList stops = Rml::Get(parameters, "color_stop_list", Rml::ColorStopList());
+        const Rml::ColorStopList stops =
+            Rml::Get(parameters, "color_stop_list", Rml::ColorStopList());
 
         float first_stop = 0.0f;
         float inv_span = 1.0f;
@@ -1055,7 +1213,10 @@ public:
             return 0;
         }
 
-        const int target_idx = AcquireLayerTarget();
+        FlushPendingClipContent();
+
+        const int target_idx = AcquireLayerTarget(
+            static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
         if (target_idx < 0) {
             return 0;
         }
@@ -1074,12 +1235,17 @@ public:
         if (m_layer_stack.size() <= 1) {
             return;
         }
+
+        FlushPendingClipContent();
+
         const Rml::LayerHandle popped = m_layer_stack.back();
         m_layer_stack.pop_back();
 
         if (LayerRecord* rec = FindLayerRecord(popped)) {
-            ReleaseLayerTargetIfUnpinned(rec->target_index);
-            rec->target_index = -1;
+            if (rec->target_index >= 0) {
+                ReleaseTargetRef(rec->target_index);
+                rec->target_index = -1;
+            }
             rec->pending_draws.clear();
         }
     }
@@ -1088,6 +1254,8 @@ public:
         if (!m_layers_supported || m_engine == nullptr) {
             return 0;
         }
+
+        FlushPendingClipContent();
 
         const Rml::LayerHandle active = CurrentLayerHandle();
         if (active == 0) {
@@ -1127,7 +1295,6 @@ public:
             return 0;
         }
 
-        // Flip V while copying so saved_tex matches LoadTexture()'s top-down layout.
         const float inv_w = 1.0f / static_cast<float>(m_width);
         const float inv_h = 1.0f / static_cast<float>(m_height);
         const float u0 = static_cast<float>(x0) * inv_w;
@@ -1161,6 +1328,8 @@ public:
             return 0;
         }
 
+        FlushPendingClipContent();
+
         const Rml::LayerHandle active = CurrentLayerHandle();
         if (active == 0) {
             return 0;
@@ -1170,12 +1339,13 @@ public:
             return 0;
         }
 
-        m_layer_pool[static_cast<size_t>(rec->target_index)].pinned_for_frame = true;
-
         auto* filter = new (std::nothrow) CompiledFilter{};
         if (filter == nullptr) {
             return 0;
         }
+
+        // Hold an explicit ownership ref until ReleaseFilter() runs.
+        AcquireTargetRef(rec->target_index);
         filter->kind = FilterKind::MaskImage;
         filter->mask_target_index = rec->target_index;
         filter->mask_texture = m_layer_pool[static_cast<size_t>(rec->target_index)].texture;
@@ -1293,6 +1463,10 @@ public:
         }
         auto* filter = reinterpret_cast<CompiledFilter*>(handle);
         if (m_live_filters.erase(filter) > 0) {
+            if (filter->kind == FilterKind::MaskImage && filter->mask_target_index >= 0) {
+                ReleaseTargetRef(filter->mask_target_index);
+                filter->mask_target_index = -1;
+            }
             delete filter;
         }
     }
@@ -1305,6 +1479,8 @@ public:
         if (!m_layers_supported || m_engine == nullptr) {
             return;
         }
+
+        FlushPendingClipContent();
 
         int cur_idx = -1;
         bool cur_is_temp = false;
@@ -1337,7 +1513,14 @@ public:
 
         const float fw = static_cast<float>(m_width);
         const float fh = static_cast<float>(m_height);
+        const uint32_t uw = static_cast<uint32_t>(m_width);
+        const uint32_t uh = static_cast<uint32_t>(m_height);
         const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
+        const bool dst_clipped =
+            m_clip_mask_enabled &&
+            m_clip_mask_target_idx >= 0 &&
+            destination == CurrentLayerHandle() &&
+            blend_mode == Rml::BlendMode::Blend;
 
         // Fast path: single MaskImage compositing directly onto destination
         if (active_filters.size() == 1 &&
@@ -1345,21 +1528,33 @@ public:
             active_filters[0]->mask_texture != nullptr &&
             IsTextureAlive(active_filters[0]->mask_texture) &&
             (destination == 0 || blend_mode == Rml::BlendMode::Blend)) {
+            const CompiledFilter* mf = active_filters[0];
             filament::Texture* src_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
             DrawCommand mask_cmd = MakeMaskEffectCommand(
-                src_tex, active_filters[0]->mask_texture, fw, fh, destination == 0);
+                src_tex, mf->mask_texture, fw, fh, destination == 0 && !dst_clipped, false);
             mask_cmd.scissor_enabled = m_scissor_enabled;
             mask_cmd.scissor_region = m_scissor_region;
 
-            if (destination == 0) {
-                m_layer_pool[static_cast<size_t>(cur_idx)].pinned_for_frame = true;
+            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_until_main_view = true;
+            if (mf->mask_target_index >= 0 &&
+                static_cast<size_t>(mf->mask_target_index) < m_layer_pool.size()) {
+                m_layer_pool[static_cast<size_t>(mf->mask_target_index)].pinned_until_main_view = true;
+            }
+
+            if (dst_clipped) {
+                m_clip_content_layer = destination;
+                m_clip_content_draws.push_back(mask_cmd);
+            } else if (destination == 0) {
                 if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
                     m_main_draws.clear();
                 }
                 m_main_draws.push_back(mask_cmd);
             } else if (LayerRecord* dst_rec = FindLayerRecord(destination)) {
-                m_layer_pool[static_cast<size_t>(cur_idx)].pinned_for_frame = true;
                 dst_rec->pending_draws.push_back(mask_cmd);
+            }
+
+            if (cur_is_temp) {
+                ReleaseTargetRef(cur_idx);
             }
             return;
         }
@@ -1381,19 +1576,20 @@ public:
                 if (f->mask_texture == nullptr || !IsTextureAlive(f->mask_texture)) {
                     continue;
                 }
-                next_idx = AcquireLayerTarget();
+                next_idx = AcquireLayerTarget(uw, uh);
                 if (next_idx >= 0) {
                     std::vector<DrawCommand> draws;
-                    draws.push_back(MakeMaskEffectCommand(cur_tex, f->mask_texture, fw, fh, false));
+                    draws.push_back(MakeMaskEffectCommand(
+                        cur_tex, f->mask_texture, fw, fh, false, false));
                     if (!EmitOffscreenPass(
                             m_layer_pool[static_cast<size_t>(next_idx)].render_target,
                             m_width, m_height, draws)) {
-                        ReleaseLayerTargetIfUnpinned(next_idx);
+                        ReleaseTargetRef(next_idx);
                         next_idx = -1;
                     }
                 }
             } else if (f->kind == FilterKind::ColorFilter) {
-                next_idx = AcquireLayerTarget();
+                next_idx = AcquireLayerTarget(uw, uh);
                 if (next_idx >= 0) {
                     std::vector<DrawCommand> draws;
                     DrawCommand cmd = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, false);
@@ -1404,7 +1600,7 @@ public:
                     if (!EmitOffscreenPass(
                             m_layer_pool[static_cast<size_t>(next_idx)].render_target,
                             m_width, m_height, draws)) {
-                        ReleaseLayerTargetIfUnpinned(next_idx);
+                        ReleaseTargetRef(next_idx);
                         next_idx = -1;
                     }
                 }
@@ -1412,7 +1608,7 @@ public:
 
             if (next_idx >= 0) {
                 if (cur_is_temp) {
-                    ReleaseLayerTargetIfUnpinned(cur_idx);
+                    ReleaseTargetRef(cur_idx);
                 }
                 cur_idx = next_idx;
                 cur_is_temp = true;
@@ -1421,8 +1617,21 @@ public:
 
         filament::Texture* final_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
 
+        if (dst_clipped) {
+            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_until_main_view = true;
+            DrawCommand cmd = MakeCopyEffectCommand(final_tex, fw, fh, full_uv, false);
+            cmd.scissor_enabled = m_scissor_enabled;
+            cmd.scissor_region = m_scissor_region;
+            m_clip_content_layer = destination;
+            m_clip_content_draws.push_back(cmd);
+            if (cur_is_temp) {
+                ReleaseTargetRef(cur_idx);
+            }
+            return;
+        }
+
         if (destination == 0) {
-            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_for_frame = true;
+            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_until_main_view = true;
             if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
                 m_main_draws.clear();
             }
@@ -1430,28 +1639,41 @@ public:
             cmd.scissor_enabled = m_scissor_enabled;
             cmd.scissor_region = m_scissor_region;
             m_main_draws.push_back(cmd);
+            if (cur_is_temp) {
+                ReleaseTargetRef(cur_idx);
+            }
             return;
         }
 
         LayerRecord* dst_rec = FindLayerRecord(destination);
         if (dst_rec == nullptr) {
             if (cur_is_temp) {
-                ReleaseLayerTargetIfUnpinned(cur_idx);
+                ReleaseTargetRef(cur_idx);
             }
             return;
         }
 
         if (blend_mode == Rml::BlendMode::Replace) {
-            if (cur_idx != dst_rec->target_index && !m_scissor_enabled) {
+            const bool is_full_res_cur =
+                m_layer_pool[static_cast<size_t>(cur_idx)].width == uw &&
+                m_layer_pool[static_cast<size_t>(cur_idx)].height == uh;
+
+            if (cur_idx != dst_rec->target_index && is_full_res_cur && !m_scissor_enabled) {
+                if (!cur_is_temp) {
+                    // Explicit shared ownership ref: PopLayer() on source can never free dst's target.
+                    AcquireTargetRef(cur_idx);
+                }
                 const int old_dst_idx = dst_rec->target_index;
                 dst_rec->target_index = cur_idx;
                 dst_rec->pending_draws.clear();
                 dst_rec->flushed_once = true;
-                ReleaseLayerTargetIfUnpinned(old_dst_idx);
+                if (old_dst_idx >= 0) {
+                    ReleaseTargetRef(old_dst_idx);
+                }
             } else {
-                const int fresh_idx = AcquireLayerTarget();
+                const int fresh_idx = AcquireLayerTarget(uw, uh);
                 if (fresh_idx < 0) {
-                    if (cur_is_temp) ReleaseLayerTargetIfUnpinned(cur_idx);
+                    if (cur_is_temp) ReleaseTargetRef(cur_idx);
                     return;
                 }
                 std::vector<DrawCommand> draws;
@@ -1466,20 +1688,25 @@ public:
                     dst_rec->target_index = fresh_idx;
                     dst_rec->pending_draws.clear();
                     dst_rec->flushed_once = true;
-                    ReleaseLayerTargetIfUnpinned(old_dst_idx);
+                    if (old_dst_idx >= 0) {
+                        ReleaseTargetRef(old_dst_idx);
+                    }
                 } else {
-                    ReleaseLayerTargetIfUnpinned(fresh_idx);
+                    ReleaseTargetRef(fresh_idx);
                 }
                 if (cur_is_temp) {
-                    ReleaseLayerTargetIfUnpinned(cur_idx);
+                    ReleaseTargetRef(cur_idx);
                 }
             }
         } else {
-            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_for_frame = true;
+            m_layer_pool[static_cast<size_t>(cur_idx)].pinned_until_main_view = true;
             DrawCommand cmd = MakeCopyEffectCommand(final_tex, fw, fh, full_uv, false);
             cmd.scissor_enabled = m_scissor_enabled;
             cmd.scissor_region = m_scissor_region;
             dst_rec->pending_draws.push_back(cmd);
+            if (cur_is_temp) {
+                ReleaseTargetRef(cur_idx);
+            }
         }
     }
 
@@ -1499,11 +1726,78 @@ private:
 
     void PushDrawToActiveLayer(const DrawCommand& cmd) {
         const Rml::LayerHandle active_layer = CurrentLayerHandle();
+        if (m_clip_mask_enabled && m_clip_mask_target_idx >= 0) {
+            if (!m_clip_content_draws.empty() && m_clip_content_layer != active_layer) {
+                FlushPendingClipContent();
+            }
+            m_clip_content_layer = active_layer;
+            m_clip_content_draws.push_back(cmd);
+            return;
+        }
+
         if (active_layer == 0) {
             m_main_draws.push_back(cmd);
         } else if (LayerRecord* rec = FindLayerRecord(active_layer)) {
             rec->pending_draws.push_back(cmd);
         }
+    }
+
+    void FlushPendingClipContent() {
+        if (m_clip_content_draws.empty()) {
+            return;
+        }
+
+        std::vector<DrawCommand> draws = std::move(m_clip_content_draws);
+        m_clip_content_draws.clear();
+        const Rml::LayerHandle target_layer = m_clip_content_layer;
+
+        if (m_clip_mask_target_idx < 0 ||
+            static_cast<size_t>(m_clip_mask_target_idx) >= m_layer_pool.size()) {
+            if (target_layer == 0) {
+                m_main_draws.insert(m_main_draws.end(), draws.begin(), draws.end());
+            } else if (LayerRecord* rec = FindLayerRecord(target_layer)) {
+                rec->pending_draws.insert(rec->pending_draws.end(), draws.begin(), draws.end());
+            }
+            return;
+        }
+
+        for (DrawCommand& cmd : draws) {
+            if (cmd.kind == DrawKind::EffectQuad) {
+                cmd.params0.y = 0.0f; // Keep sRGB premul inside offscreen content pass
+            }
+        }
+
+        const int content_idx = AcquireLayerTarget(
+            static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
+        if (content_idx < 0) {
+            return;
+        }
+
+        if (!EmitOffscreenPass(
+                m_layer_pool[static_cast<size_t>(content_idx)].render_target,
+                m_width, m_height, draws)) {
+            ReleaseTargetRef(content_idx);
+            return;
+        }
+
+        m_layer_pool[static_cast<size_t>(content_idx)].pinned_until_main_view = true;
+        m_layer_pool[static_cast<size_t>(m_clip_mask_target_idx)].pinned_until_main_view = true;
+
+        DrawCommand masked = MakeMaskEffectCommand(
+            m_layer_pool[static_cast<size_t>(content_idx)].texture,
+            m_layer_pool[static_cast<size_t>(m_clip_mask_target_idx)].texture,
+            static_cast<float>(m_width),
+            static_cast<float>(m_height),
+            target_layer == 0,
+            m_clip_mask_inverted);
+
+        if (target_layer == 0) {
+            m_main_draws.push_back(masked);
+        } else if (LayerRecord* rec = FindLayerRecord(target_layer)) {
+            rec->pending_draws.push_back(masked);
+        }
+
+        ReleaseTargetRef(content_idx);
     }
 
     filament::Material* LoadMaterialAsset(const char* path) {
@@ -1649,29 +1943,44 @@ private:
         filament::Texture* mask_tex,
         float w,
         float h,
-        bool to_linear) const {
+        bool to_linear,
+        bool invert_mask) const {
         DrawCommand cmd = MakeCopyEffectCommand(
             src_tex, w, h, filament::math::float4{0.0f, 1.0f, 1.0f, -1.0f}, to_linear);
         cmd.mask_texture = mask_tex != nullptr ? mask_tex : m_white_texture;
         cmd.params0.x = 2.0f;
+        cmd.params0.z = invert_mask ? 1.0f : 0.0f;
         return cmd;
     }
 
-    int AcquireLayerTarget() {
-        const uint32_t uw = static_cast<uint32_t>(m_width);
-        const uint32_t uh = static_cast<uint32_t>(m_height);
+    int AcquireLayerTarget(uint32_t req_w, uint32_t req_h) {
+        m_used_layers_this_frame = true;
 
+        size_t matching_count = 0;
         for (size_t i = 0; i < m_layer_pool.size(); ++i) {
             LayerTarget& lt = m_layer_pool[i];
-            if (!lt.in_use && !lt.pinned_for_frame &&
-                lt.width == uw && lt.height == uh &&
-                lt.texture != nullptr && lt.render_target != nullptr) {
-                lt.in_use = true;
-                return static_cast<int>(i);
+            if (lt.width == req_w && lt.height == req_h) {
+                ++matching_count;
+                if (lt.owner_refs == 0 && !lt.pinned_until_main_view &&
+                    lt.texture != nullptr && lt.render_target != nullptr) {
+                    lt.owner_refs = 1;
+                    return static_cast<int>(i);
+                }
             }
         }
 
-        filament::Texture* tex = CreateRenderableTexture(uw, uh);
+        const bool is_full_res =
+            (req_w == static_cast<uint32_t>(m_width) &&
+             req_h == static_cast<uint32_t>(m_height));
+        const size_t max_allowed = is_full_res ? kMaxFullResLayerTargets : kMaxHalfResLayerTargets;
+        if (matching_count >= max_allowed) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: layer target cap (%zu) reached for %ux%u.",
+                        max_allowed, req_w, req_h);
+            return -1;
+        }
+
+        filament::Texture* tex = CreateRenderableTexture(req_w, req_h);
         if (tex == nullptr) {
             return -1;
         }
@@ -1684,15 +1993,55 @@ private:
         }
 
         m_layer_textures.insert(tex);
-        m_layer_pool.push_back(LayerTarget{tex, rt, uw, uh, true, false});
+        m_layer_pool.push_back(LayerTarget{tex, rt, req_w, req_h, 1, false});
         return static_cast<int>(m_layer_pool.size() - 1);
     }
 
-    void ReleaseLayerTargetIfUnpinned(int idx) {
+    void AcquireTargetRef(int idx) {
         if (idx >= 0 && static_cast<size_t>(idx) < m_layer_pool.size()) {
-            LayerTarget& lt = m_layer_pool[static_cast<size_t>(idx)];
-            if (!lt.pinned_for_frame) {
-                lt.in_use = false;
+            ++m_layer_pool[static_cast<size_t>(idx)].owner_refs;
+        }
+    }
+
+    void ReleaseTargetRef(int idx) {
+        if (idx >= 0 && static_cast<size_t>(idx) < m_layer_pool.size()) {
+            int& refs = m_layer_pool[static_cast<size_t>(idx)].owner_refs;
+            if (refs > 0) {
+                --refs;
+            }
+        }
+    }
+
+    void TryReclaimIdleLayerTargets() {
+        for (const LayerTarget& lt : m_layer_pool) {
+            if (lt.owner_refs > 0 || lt.pinned_until_main_view) {
+                return;
+            }
+        }
+
+        for (LayerTarget& lt : m_layer_pool) {
+            if (lt.texture != nullptr) {
+                m_layer_textures.erase(lt.texture);
+            }
+            if (lt.render_target != nullptr) {
+                m_retired_render_targets.push_back(
+                    RetiredRenderTarget{lt.render_target, lt.texture,
+                                        m_frame_counter + kResourceRetireFrames});
+            }
+            if (lt.texture != nullptr) {
+                m_retired_textures.push_back(
+                    RetiredTexture{lt.texture, m_frame_counter + kResourceRetireFrames});
+            }
+        }
+        m_layer_pool.clear();
+        m_idle_layer_frames = 0;
+    }
+
+    void InvalidateMaskFilterReferences() {
+        for (CompiledFilter* filter : m_live_filters) {
+            if (filter != nullptr && filter->kind == FilterKind::MaskImage) {
+                filter->mask_target_index = -1;
+                filter->mask_texture = nullptr;
             }
         }
     }
@@ -1752,7 +2101,8 @@ private:
         const float fh = static_cast<float>(m_height);
 
         if (rec.flushed_once) {
-            const int fresh_idx = AcquireLayerTarget();
+            const int fresh_idx = AcquireLayerTarget(
+                static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
             if (fresh_idx < 0) {
                 return false;
             }
@@ -1767,10 +2117,10 @@ private:
             if (!EmitOffscreenPass(
                     m_layer_pool[static_cast<size_t>(fresh_idx)].render_target,
                     m_width, m_height, draws)) {
-                ReleaseLayerTargetIfUnpinned(fresh_idx);
+                ReleaseTargetRef(fresh_idx);
                 return false;
             }
-            ReleaseLayerTargetIfUnpinned(rec.target_index);
+            ReleaseTargetRef(rec.target_index);
             rec.target_index = fresh_idx;
             return true;
         }
@@ -1788,7 +2138,8 @@ private:
     }
 
     int SnapshotMainDrawsToLayer() {
-        const int snap_idx = AcquireLayerTarget();
+        const int snap_idx = AcquireLayerTarget(
+            static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
         if (snap_idx < 0) {
             return -1;
         }
@@ -1805,7 +2156,7 @@ private:
         if (!EmitOffscreenPass(
                 m_layer_pool[static_cast<size_t>(snap_idx)].render_target,
                 m_width, m_height, draws)) {
-            ReleaseLayerTargetIfUnpinned(snap_idx);
+            ReleaseTargetRef(snap_idx);
             return -1;
         }
         return snap_idx;
@@ -1815,21 +2166,50 @@ private:
         filament::Texture* src_tex,
         float sigma,
         const filament::math::float4& uv_clamp) {
-        const int iterations = sigma > 16.0f ? 2 : 1;
-        const float iter_sigma = iterations > 1 ? (sigma * 0.70710678f) : sigma;
+        const bool use_half_res = (sigma > 4.0f && m_width >= 4 && m_height >= 4);
+        const int work_w = use_half_res ? std::max(1, m_width / 2) : m_width;
+        const int work_h = use_half_res ? std::max(1, m_height / 2) : m_height;
+        const uint32_t uw = static_cast<uint32_t>(work_w);
+        const uint32_t uh = static_cast<uint32_t>(work_h);
+        const float work_sigma = use_half_res ? (sigma * 0.5f) : sigma;
+
+        const int iterations = work_sigma > 16.0f ? 2 : 1;
+        const float iter_sigma = iterations > 1 ? (work_sigma * 0.70710678f) : work_sigma;
         const float step_px = std::max(1.0f, (iter_sigma * 2.5f) / 10.0f);
 
-        const float fw = static_cast<float>(m_width);
-        const float fh = static_cast<float>(m_height);
+        const float fw = static_cast<float>(work_w);
+        const float fh = static_cast<float>(work_h);
         const float inv_w = 1.0f / fw;
         const float inv_h = 1.0f / fh;
         const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
+        const filament::math::float4 work_clamp{
+            std::max(uv_clamp.x, 0.5f * inv_w),
+            std::max(uv_clamp.y, 0.5f * inv_h),
+            std::min(uv_clamp.z, 1.0f - 0.5f * inv_w),
+            std::min(uv_clamp.w, 1.0f - 0.5f * inv_h)
+        };
 
         filament::Texture* cur_tex = src_tex;
         int last_idx = -1;
 
+        if (use_half_res) {
+            const int down_idx = AcquireLayerTarget(uw, uh);
+            if (down_idx >= 0) {
+                std::vector<DrawCommand> draws;
+                draws.push_back(MakeCopyEffectCommand(src_tex, fw, fh, full_uv, false));
+                if (EmitOffscreenPass(
+                        m_layer_pool[static_cast<size_t>(down_idx)].render_target,
+                        work_w, work_h, draws)) {
+                    cur_tex = m_layer_pool[static_cast<size_t>(down_idx)].texture;
+                    last_idx = down_idx;
+                } else {
+                    ReleaseTargetRef(down_idx);
+                }
+            }
+        }
+
         for (int it = 0; it < iterations; ++it) {
-            const int h_idx = AcquireLayerTarget();
+            const int h_idx = AcquireLayerTarget(uw, uh);
             if (h_idx < 0) {
                 return last_idx;
             }
@@ -1838,21 +2218,21 @@ private:
                 DrawCommand blur_h = MakeCopyEffectCommand(cur_tex, fw, fh, full_uv, false);
                 blur_h.params0 = {1.0f, 0.0f, iter_sigma, step_px};
                 blur_h.blur_dir = {inv_w, 0.0f, 0.0f, 0.0f};
-                blur_h.uv_clamp = uv_clamp;
+                blur_h.uv_clamp = work_clamp;
                 draws.push_back(blur_h);
                 if (!EmitOffscreenPass(
                         m_layer_pool[static_cast<size_t>(h_idx)].render_target,
-                        m_width, m_height, draws)) {
-                    ReleaseLayerTargetIfUnpinned(h_idx);
+                        work_w, work_h, draws)) {
+                    ReleaseTargetRef(h_idx);
                     return last_idx;
                 }
             }
 
             if (last_idx >= 0) {
-                ReleaseLayerTargetIfUnpinned(last_idx);
+                ReleaseTargetRef(last_idx);
             }
 
-            const int v_idx = AcquireLayerTarget();
+            const int v_idx = AcquireLayerTarget(uw, uh);
             if (v_idx < 0) {
                 return h_idx;
             }
@@ -1862,17 +2242,17 @@ private:
                     m_layer_pool[static_cast<size_t>(h_idx)].texture, fw, fh, full_uv, false);
                 blur_v.params0 = {1.0f, 0.0f, iter_sigma, step_px};
                 blur_v.blur_dir = {0.0f, inv_h, 0.0f, 0.0f};
-                blur_v.uv_clamp = uv_clamp;
+                blur_v.uv_clamp = work_clamp;
                 draws.push_back(blur_v);
                 if (!EmitOffscreenPass(
                         m_layer_pool[static_cast<size_t>(v_idx)].render_target,
-                        m_width, m_height, draws)) {
-                    ReleaseLayerTargetIfUnpinned(v_idx);
+                        work_w, work_h, draws)) {
+                    ReleaseTargetRef(v_idx);
                     return h_idx;
                 }
             }
 
-            ReleaseLayerTargetIfUnpinned(h_idx);
+            ReleaseTargetRef(h_idx);
             cur_tex = m_layer_pool[static_cast<size_t>(v_idx)].texture;
             last_idx = v_idx;
         }
@@ -1885,9 +2265,11 @@ private:
         const filament::math::float4& uv_clamp) {
         const float fw = static_cast<float>(m_width);
         const float fh = static_cast<float>(m_height);
+        const uint32_t uw = static_cast<uint32_t>(m_width);
+        const uint32_t uh = static_cast<uint32_t>(m_height);
         const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
 
-        int shadow_idx = AcquireLayerTarget();
+        int shadow_idx = AcquireLayerTarget(uw, uh);
         if (shadow_idx < 0) {
             return -1;
         }
@@ -1901,7 +2283,7 @@ private:
             if (!EmitOffscreenPass(
                     m_layer_pool[static_cast<size_t>(shadow_idx)].render_target,
                     m_width, m_height, draws)) {
-                ReleaseLayerTargetIfUnpinned(shadow_idx);
+                ReleaseTargetRef(shadow_idx);
                 return -1;
             }
         }
@@ -1910,14 +2292,14 @@ private:
             const int blurred_idx = RunGaussianBlur(
                 m_layer_pool[static_cast<size_t>(shadow_idx)].texture, filter.sigma, uv_clamp);
             if (blurred_idx >= 0) {
-                ReleaseLayerTargetIfUnpinned(shadow_idx);
+                ReleaseTargetRef(shadow_idx);
                 shadow_idx = blurred_idx;
             }
         }
 
-        const int merged_idx = AcquireLayerTarget();
+        const int merged_idx = AcquireLayerTarget(uw, uh);
         if (merged_idx < 0) {
-            ReleaseLayerTargetIfUnpinned(shadow_idx);
+            ReleaseTargetRef(shadow_idx);
             return -1;
         }
         {
@@ -1929,13 +2311,13 @@ private:
             if (!EmitOffscreenPass(
                     m_layer_pool[static_cast<size_t>(merged_idx)].render_target,
                     m_width, m_height, draws)) {
-                ReleaseLayerTargetIfUnpinned(shadow_idx);
-                ReleaseLayerTargetIfUnpinned(merged_idx);
+                ReleaseTargetRef(shadow_idx);
+                ReleaseTargetRef(merged_idx);
                 return -1;
             }
         }
 
-        ReleaseLayerTargetIfUnpinned(shadow_idx);
+        ReleaseTargetRef(shadow_idx);
         return merged_idx;
     }
 
@@ -2521,6 +2903,8 @@ private:
     std::array<size_t, kFrameRingSize> m_active_pass_count{};
     std::vector<LayerTarget> m_layer_pool;
     std::unordered_set<filament::Texture*> m_layer_textures;
+    bool m_used_layers_this_frame = false;
+    uint32_t m_idle_layer_frames = 0;
 
     std::array<std::vector<filament::MaterialInstance*>, kFrameRingSize> m_solid_mi_pools;
     std::array<std::vector<TexturedMiSlot>, kFrameRingSize> m_textured_mi_pools;
@@ -2533,6 +2917,12 @@ private:
     size_t m_effect_used_in_slot = 0;
 
     std::vector<DrawCommand> m_main_draws;
+    std::vector<DrawCommand> m_clip_content_draws;
+    Rml::LayerHandle m_clip_content_layer = 0;
+    bool m_clip_mask_enabled = false;
+    bool m_clip_mask_inverted = false;
+    int m_clip_mask_target_idx = -1;
+
     std::vector<LayerRecord> m_layer_records;
     std::vector<Rml::LayerHandle> m_layer_stack;
     Rml::LayerHandle m_next_layer_handle = 1;
