@@ -41,13 +41,14 @@ constexpr float kGeometryEpsilon      = 0.5f;
 constexpr float kImeEaseSnappiness    = 22.0f;
 constexpr Uint64 kInsetsPollIdleMs    = 50;
 constexpr Uint64 kInsetsPollActiveMs  = 16;
+constexpr Uint64 kImeOpenPollBoostMs  = 650;
 
 constexpr Uint64 kBackspaceBaseMs     = 26;
 constexpr Uint64 kBackspaceFastMs     = 16;
 constexpr int kMaxPendingBackspaces   = 256;
 
 // -----------------------------------------------------------------------------
-// Android Live System & IME Insets (API 30+ WindowInsets + API 26-29 Fallback)
+// Android Live System & IME Insets (API 30+ WindowInsets + VisibleFrame Fallback)
 // -----------------------------------------------------------------------------
 
 struct AndroidInsets {
@@ -77,7 +78,7 @@ struct AndroidInsetsJNI {
     jfieldID insets_top = nullptr;
     jfieldID insets_bottom = nullptr;
 
-    // API 26-29 fallback Rect
+    // Visible display frame Rect (used on API 26-29 and as API 30+ resume fallback)
     jclass rect_class = nullptr;
     jmethodID rect_ctor = nullptr;
     jfieldID rect_top = nullptr;
@@ -175,7 +176,8 @@ bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity) {
         }
     }
 
-    if (!jni.has_api30 && jni.view_get_visible_frame != nullptr) {
+    // Always prepare Rect fallback so stale API 30+ root insets after app switch still recover.
+    if (jni.view_get_visible_frame != nullptr) {
         jclass rect_local = env->FindClass("android/graphics/Rect");
         ClearJniException(env);
 
@@ -248,7 +250,12 @@ AndroidInsets QueryAndroidInsets() {
 
                         result.valid = true;
                     }
-                } else if (jni.rect_class != nullptr) {
+                }
+
+                // Fallback when API < 30 OR when API 30+ root insets stay stale (0) after app switch.
+                if (jni.rect_class != nullptr &&
+                    jni.view_get_visible_frame != nullptr &&
+                    (!result.valid || result.ime_bottom == 0)) {
                     jobject rect = env->NewObject(jni.rect_class, jni.rect_ctor);
                     ClearJniException(env);
 
@@ -259,12 +266,13 @@ AndroidInsets QueryAndroidInsets() {
                         const int r_top    = static_cast<int>(env->GetIntField(rect, jni.rect_top));
                         const int r_bottom = static_cast<int>(env->GetIntField(rect, jni.rect_bottom));
 
-                        result.top = std::max(0, r_top);
+                        if (!result.valid || result.top == 0) {
+                            result.top = std::max(0, r_top);
+                        }
                         const int bottom_diff = result.decor_height - r_bottom;
-                        result.ime_bottom =
-                            (result.decor_height > 0 && bottom_diff > result.decor_height / 6)
-                                ? bottom_diff
-                                : 0;
+                        if (result.decor_height > 0 && bottom_diff > result.decor_height / 6) {
+                            result.ime_bottom = std::max(result.ime_bottom, bottom_diff);
+                        }
                         result.valid = true;
                     }
                 }
@@ -338,6 +346,7 @@ public:
         m_keyboard_active = false;
         m_has_input_area = false;
         m_last_insets_poll_ms = 0;
+        m_ime_boost_until_ms = 0;
         ResetPendingBackspaces();
 
         CreateAndroidTextInputProps();
@@ -360,16 +369,20 @@ public:
 
         switch (event.type) {
             case SDL_EVENT_FINGER_DOWN:
-                // Ensure queued deletes finish before touch changes caret/focus;
-                // never consume touch so UI and 3D modules receive it normally.
+                // User touching our window guarantees we are in foreground.
+                if (m_paused) {
+                    RecoverForeground();
+                }
                 FlushPendingBackspaces(win);
                 return false;
 
             case SDL_EVENT_TEXT_EDITING:
-                // Android IME composing is handled via patched SDLInputConnection.java.
                 return true;
 
             case SDL_EVENT_TEXT_INPUT: {
+                if (m_paused) {
+                    RecoverForeground();
+                }
                 if (GetFocusedTextControl() == nullptr) {
                     return false;
                 }
@@ -445,6 +458,14 @@ public:
                 StopAndroidTextInput(win);
                 return false;
 
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            case SDL_EVENT_WINDOW_SHOWN:
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WILL_ENTER_FOREGROUND:
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+                RecoverForeground();
+                return false;
+
             default:
                 return false;
         }
@@ -460,7 +481,6 @@ public:
             return;
         }
 
-        // If focused element was removed from DOM without firing blur, close IME cleanly.
         if (m_keyboard_active && GetFocusedTextControl() == nullptr) {
             StopAndroidTextInput(win);
         }
@@ -479,15 +499,24 @@ public:
         m_paused = paused;
         if (paused) {
             ResetPendingBackspaces();
+            if (Rml::Context* ctx = api::rml()) {
+                if (Rml::Element* focused = ctx->GetFocusElement()) {
+                    if (IsEditableTextElement(focused)) {
+                        focused->Blur();
+                    }
+                }
+            }
             StopAndroidTextInput(api::window());
+            m_service.ime_target = 0.0f;
+            m_service.ime_bottom = 0.0f;
+            m_service.ime_visible = false;
+            m_service.pause_insets_poll = false;
         } else {
-            m_last_insets_poll_ms = 0;
-            PollAndroidInsetsNow(false);
+            RecoverForeground();
         }
     }
 
     void onShutdown() override {
-        // Remove service BEFORE tearing down state (api.h lifetime contract).
         api::removeService("keyboard");
         g_instance = nullptr;
 
@@ -506,6 +535,9 @@ public:
     void OnFocusEvent(Rml::Event& event) {
         Rml::Element* target = event.GetTargetElement();
         if (IsEditableTextElement(target)) {
+            if (m_paused) {
+                RecoverForeground();
+            }
             StartAndroidTextInput(api::window(), target);
         }
     }
@@ -514,7 +546,6 @@ public:
         if (!IsEditableTextElement(event.GetTargetElement())) {
             return;
         }
-        // Only stop if focus did not immediately move to another text control.
         if (GetFocusedTextControl() == nullptr) {
             StopAndroidTextInput(api::window());
         }
@@ -598,9 +629,21 @@ private:
 
     static void RefreshInsetsTrampoline() {
         if (g_instance != nullptr) {
+            g_instance->m_paused = false;
+            g_instance->m_service.pause_insets_poll = false;
             g_instance->m_last_insets_poll_ms = 0;
+            g_instance->m_ime_boost_until_ms = SDL_GetTicks() + kImeOpenPollBoostMs;
             g_instance->PollAndroidInsetsNow(false);
         }
+    }
+
+    void RecoverForeground() {
+        m_paused = false;
+        m_has_input_area = false;
+        m_service.pause_insets_poll = false;
+        m_last_insets_poll_ms = 0;
+        m_ime_boost_until_ms = SDL_GetTicks() + kImeOpenPollBoostMs;
+        PollAndroidInsetsNow(false);
     }
 
     void CreateAndroidTextInputProps() {
@@ -650,7 +693,6 @@ private:
         m_focus_listener = std::make_unique<FocusBridgeListener>(*this, true);
         m_blur_listener  = std::make_unique<FocusBridgeListener>(*this, false);
 
-        // Capture phase catches non-bubbling focus/blur on any document or control.
         m_root_element->AddEventListener("focus", m_focus_listener.get(), true);
         m_root_element->AddEventListener("blur", m_blur_listener.get(), true);
     }
@@ -708,7 +750,6 @@ private:
             }
         }
 
-        // Re-trigger IME if user manually hid keyboard while control remained focused.
         if (!SDL_TextInputActive(win) || !SDL_ScreenKeyboardShown(win)) {
             if (SDL_TextInputActive(win)) {
                 SDL_StopTextInput(win);
@@ -725,7 +766,9 @@ private:
         }
 
         m_keyboard_active = true;
+        m_service.pause_insets_poll = false;
         m_last_insets_poll_ms = 0;
+        m_ime_boost_until_ms = SDL_GetTicks() + kImeOpenPollBoostMs;
     }
 
     void StopAndroidTextInput(SDL_Window* win) {
@@ -803,10 +846,11 @@ private:
         const Uint64 now_ms = SDL_GetTicks();
         const bool ime_gliding =
             std::fabs(m_service.ime_target - m_service.ime_bottom) > kGeometryEpsilon;
+        const bool boost_active = now_ms < m_ime_boost_until_ms;
 
-        // Skip JNI completely during active scroll unless IME itself is animating.
-        if (!m_service.pause_insets_poll || ime_gliding) {
-            const Uint64 poll_interval = ime_gliding ? kInsetsPollActiveMs : kInsetsPollIdleMs;
+        if (!m_service.pause_insets_poll || ime_gliding || boost_active) {
+            const Uint64 poll_interval =
+                (ime_gliding || boost_active) ? kInsetsPollActiveMs : kInsetsPollIdleMs;
             if (m_last_insets_poll_ms == 0 ||
                 (now_ms >= m_last_insets_poll_ms &&
                  (now_ms - m_last_insets_poll_ms) >= poll_interval)) {
@@ -843,6 +887,7 @@ private:
     SDL_Event m_pending_backspace_event{};
 
     Uint64 m_last_insets_poll_ms = 0;
+    Uint64 m_ime_boost_until_ms = 0;
 };
 
 } // namespace
