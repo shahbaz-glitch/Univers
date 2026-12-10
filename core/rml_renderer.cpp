@@ -7,6 +7,7 @@
 
 #include <filament/Box.h>
 #include <filament/Camera.h>
+#include <filament/ColorGrading.h>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
 #include <filament/Material.h>
@@ -16,6 +17,7 @@
 #include <filament/Scene.h>
 #include <filament/Texture.h>
 #include <filament/TextureSampler.h>
+#include <filament/ToneMapper.h>
 #include <filament/VertexBuffer.h>
 #include <filament/View.h>
 #include <filament/Viewport.h>
@@ -198,6 +200,11 @@ public:
             return false;
         }
 
+        filament::LinearToneMapper linear_tone_mapper;
+        m_color_grading = filament::ColorGrading::Builder()
+            .toneMapper(&linear_tone_mapper)
+            .build(*m_engine);
+
         m_ui_scene = m_engine->createScene();
         m_ui_view = m_engine->createView();
         m_ui_camera_entity = utils::EntityManager::get().create();
@@ -215,7 +222,7 @@ public:
         }
 
         if (m_ui_scene == nullptr || m_ui_view == nullptr ||
-            m_ui_camera == nullptr || !entities_ok) {
+            m_ui_camera == nullptr || m_color_grading == nullptr || !entities_ok) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "RmlFilament: failed to allocate Filament UI scene/view/camera.");
             Shutdown();
@@ -225,12 +232,19 @@ public:
         m_ui_view->setScene(m_ui_scene);
         m_ui_view->setCamera(m_ui_camera);
         m_ui_view->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
-        m_ui_view->setPostProcessingEnabled(false);
+        m_ui_view->setColorGrading(m_color_grading);
+        m_ui_view->setPostProcessingEnabled(true);
         m_ui_view->setShadowingEnabled(false);
         m_ui_view->setFrustumCullingEnabled(false);
         m_ui_view->setScreenSpaceRefractionEnabled(false);
         m_ui_view->setAntiAliasing(filament::View::AntiAliasing::NONE);
         m_ui_view->setDithering(filament::View::Dithering::NONE);
+
+        filament::View::MultiSampleAntiAliasingOptions msaa{};
+        msaa.enabled = true;
+        msaa.sampleCount = 4;
+        msaa.customResolve = false;
+        m_ui_view->setMultiSampleAntiAliasingOptions(msaa);
 
         Resize(m_width, m_height);
         return true;
@@ -301,6 +315,11 @@ public:
         if (m_ui_view != nullptr) {
             m_engine->destroy(m_ui_view);
             m_ui_view = nullptr;
+        }
+
+        if (m_color_grading != nullptr) {
+            m_engine->destroy(m_color_grading);
+            m_color_grading = nullptr;
         }
 
         if (m_ui_camera != nullptr) {
@@ -376,9 +395,6 @@ public:
         }
     }
 
-    // Must run strictly BEFORE filament::Renderer::beginFrame() so all
-    // Texture::setImage, VertexBuffer, MaterialInstance, and RenderableManager
-    // mutations are committed cleanly before the render pass starts.
     void PrepareFrame(Rml::Context* ctx) {
         if (m_engine == nullptr || ctx == nullptr) {
             return;
@@ -386,21 +402,14 @@ public:
 
         DetachActiveRenderableFromScene();
 
-        // Only rotate the ring and advance GPU retirement when the previous
-        // prepared frame was actually submitted via beginFrame()/endFrame().
         if (m_rendered_since_prep) {
             ++m_frame_counter;
             m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
             m_rendered_since_prep = false;
         }
 
-        // 1. Destroy the recycled slot's Renderable first
         DestroyRenderableSlot(m_frame_slot);
-
-        // 2. Destroy any MaterialInstance in this slot still referencing a released texture
         RetireStaleTexturedMaterialInstances(m_frame_slot);
-
-        // 3. Only destroy retired geometries/textures after >= 5 submitted frames AND 0 MI refs
         FlushReadyRetiredResources();
 
         m_draw_commands.clear();
@@ -414,7 +423,6 @@ public:
         BuildFrameRenderable();
     }
 
-    // Must ONLY call renderer->render(view) — zero engine/resource mutations inside beginFrame().
     void Render(filament::Renderer* renderer) {
         m_rendered_since_prep = true;
         if (renderer != nullptr && m_ui_view != nullptr && m_in_scene_slot >= 0) {
@@ -586,7 +594,6 @@ public:
             return 0;
         }
 
-        // Premultiply RGB by Alpha to match RmlUi 6.3 and Filament transparent blending.
         const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
         for (size_t i = 0; i < pixel_count; ++i) {
             uint8_t* p = pixels + i * 4;
@@ -931,6 +938,7 @@ private:
     filament::Material* m_material = nullptr;
     filament::Texture* m_white_texture = nullptr;
     filament::TextureSampler m_sampler;
+    filament::ColorGrading* m_color_grading = nullptr;
 
     filament::Scene* m_ui_scene = nullptr;
     filament::View* m_ui_view = nullptr;
@@ -963,8 +971,6 @@ FilamentRmlRenderInterface* g_active_renderer = nullptr;
 
 // -----------------------------------------------------------------------------
 // Module 1: Renderer Host (InitPriority = -10, RenderLayer = 1000)
-// Initializes BEFORE RmlUi (0), shuts down AFTER RmlUi (0), and ONLY submits
-// renderer->render(view) inside beginFrame()/endFrame().
 // -----------------------------------------------------------------------------
 
 class RmlRendererModule final : public api::Module {
@@ -1027,8 +1033,6 @@ private:
 
 // -----------------------------------------------------------------------------
 // Module 2: Pre-beginFrame UI Frame Prep (InitPriority = 9000, RenderLayer = 999)
-// Runs onUpdate() LAST (after keyboard, chat, selection, panel, and 3D HUDs)
-// and strictly BEFORE filament::Renderer::beginFrame().
 // -----------------------------------------------------------------------------
 
 class RmlFramePrepModule final : public api::Module {
