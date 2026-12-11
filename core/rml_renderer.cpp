@@ -208,7 +208,7 @@ const char* GetShortDiagReport() {
     std::snprintf(
         buf, sizeof(buf),
         "STATUS: %s | MAT u=%d fx=%d g=%d\n"
-        "SYNC prep=%llu rend=%llu SKIP=%llu | ORPHAN_SLT=%d draw=%d\n"
+        "SYNC prep=%llu rend=%llu GUARD=%llu | ORPHAN_SLT=%d draw=%d\n"
         "SLT tot=%d ok=%d fail=%d curD=%d | SAME_RT=%d/%d\n"
         "DRAW D=%d(s%d t%d g%d fx%d) P=%d(pk%d) pool=%dF+%dH(pk%d own%d pdr%d)\n"
         "ERR cap=%d pF=%d bF=%d tF=%d rtF=%d dG=%d dT=%d dC=%d cmLk=%d lLk=%d\n"
@@ -744,6 +744,7 @@ public:
         m_clip_mask_inverted = false;
         m_clip_mask_target_idx = -1;
         m_layers_supported = false;
+        m_rendered_since_prep = true;
         m_engine = nullptr;
     }
 
@@ -771,6 +772,7 @@ public:
         m_clip_content_draws.shrink_to_fit();
         m_pending_bake_textures.clear();
         m_idle_layer_frames = 0;
+        m_rendered_since_prep = true;
     }
 
     void Resize(int width, int height) {
@@ -781,20 +783,23 @@ public:
         m_width = new_w;
         m_height = new_h;
 
-        if (size_changed && m_engine != nullptr && !m_layer_pool.empty()) {
-            DetachActiveRenderableFromScene();
-            m_engine->flushAndWait();
-            for (size_t s = 0; s < kFrameRingSize; ++s) {
-                DestroyRenderableSlot(s);
-                ClearOffscreenPassRenderables(s);
-                DestroyEffectPool(s);
+        if (size_changed && m_engine != nullptr) {
+            if (!m_layer_pool.empty()) {
+                DetachActiveRenderableFromScene();
+                m_engine->flushAndWait();
+                for (size_t s = 0; s < kFrameRingSize; ++s) {
+                    DestroyRenderableSlot(s);
+                    ClearOffscreenPassRenderables(s);
+                    DestroyEffectPool(s);
+                }
+                m_main_draws.clear();
+                m_clip_content_draws.clear();
+                m_pending_bake_textures.clear();
+                InvalidateMaskFilterReferences();
+                DestroyAllLayerTargets();
+                m_idle_layer_frames = 0;
             }
-            m_main_draws.clear();
-            m_clip_content_draws.clear();
-            m_pending_bake_textures.clear();
-            InvalidateMaskFilterReferences();
-            DestroyAllLayerTargets();
-            m_idle_layer_frames = 0;
+            m_rendered_since_prep = true;
         }
 
         if (m_ui_view != nullptr) {
@@ -816,25 +821,22 @@ public:
             return;
         }
 
+        // CRITICAL VSYNC / BAKE GUARD:
+        // Never overwrite an unrendered prepared frame when Filament's beginFrame()
+        // skipped rendering. Overwriting it would destroy queued offscreen
+        // SaveLayerAsTexture() bake passes before the GPU executes them, leaving
+        // RmlUi's cached box-shadow textures permanently blank/transparent.
+        if (!m_rendered_since_prep) {
+            ++g_rdiag.skipped_frames;
+            return;
+        }
+
         ++g_rdiag.prep_frames;
         DetachActiveRenderableFromScene();
 
-        if (m_rendered_since_prep) {
-            ++m_frame_counter;
-            m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
-            m_rendered_since_prep = false;
-        } else {
-            // Previous PrepareFrame() was NEVER rendered by Filament (beginFrame() skipped)!
-            ++g_rdiag.skipped_frames;
-            if (!m_pending_bake_textures.empty()) {
-                g_rdiag.orphan_slt_total += static_cast<int>(m_pending_bake_textures.size());
-                for (filament::Texture* t : m_pending_bake_textures) {
-                    m_orphaned_saved_textures.insert(t);
-                    UpdateBakeStatus(t, 2); // ORPHAN_SKIP
-                }
-                m_pending_bake_textures.clear();
-            }
-        }
+        ++m_frame_counter;
+        m_frame_slot = (m_frame_slot + 1) % kFrameRingSize;
+        m_rendered_since_prep = false;
 
         DestroyRenderableSlot(m_frame_slot);
         ClearOffscreenPassRenderables(m_frame_slot);
@@ -917,7 +919,6 @@ public:
             m_in_scene_slot = static_cast<int>(m_frame_slot);
         }
 
-        // Snapshot deep telemetry
         g_rdiag.cur.main_draws = static_cast<int>(m_main_draws.size());
         for (const DrawCommand& c : m_main_draws) {
             if (c.kind == DrawKind::EffectQuad) ++g_rdiag.cur.main_fx;
@@ -977,7 +978,7 @@ public:
 
         if (!m_pending_bake_textures.empty()) {
             for (filament::Texture* t : m_pending_bake_textures) {
-                UpdateBakeStatus(t, 1); // OK (GPU render pass actually submitted)
+                UpdateBakeStatus(t, 1);
             }
             m_pending_bake_textures.clear();
         }
@@ -1623,7 +1624,7 @@ public:
         brec.h = bh;
         brec.sc_on = m_scissor_enabled ? 1 : 0;
         brec.x0 = x0; brec.y0 = y0; brec.x1 = x1; brec.y1 = y1;
-        brec.status = 0; // PEND until Render() submits the pass
+        brec.status = 0;
         brec.tex = saved_tex;
         RecordBake(brec);
 
