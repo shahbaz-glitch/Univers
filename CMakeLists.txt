@@ -91,7 +91,7 @@ foreach(lib IN LISTS FILAMENT_OPTIONAL_LIBS)
 endforeach()
 
 add_library(Filament::Core INTERFACE IMPORTED)
-target_include_directories(Filament::Core INTERFACE "${FILAMENT_INCLUDE_DIR}")
+target_include_directories(Filament::Core SYSTEM INTERFACE "${FILAMENT_INCLUDE_DIR}")
 target_link_libraries(
     Filament::Core
     INTERFACE
@@ -195,6 +195,11 @@ target_include_directories(
     main
     PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}"
+)
+
+target_include_directories(
+    main
+    SYSTEM PRIVATE
     "${RMLUI_BACKENDS_DIR}"
 )
 
@@ -207,19 +212,31 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/materials")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/third_party")
-    target_include_directories(main PRIVATE "${CMAKE_CURRENT_LIST_DIR}/third_party")
+    target_include_directories(main SYSTEM PRIVATE "${CMAKE_CURRENT_LIST_DIR}/third_party")
 endif()
 
 target_compile_definitions(main PRIVATE RMLUI_SDL_VERSION_MAJOR=3)
 
-# Clean warnings + dead-code stripping on app code only
+# Keep build output focused on Ultron code (silence third-party backend file warnings)
+set_source_files_properties(
+    "${RMLUI_BACKENDS_DIR}/RmlUi_Platform_SDL.cpp"
+    PROPERTIES COMPILE_OPTIONS "-w"
+)
+
+# Production optimization + clean warnings + dead-code & symbol stripping
 target_compile_options(
     main
     PRIVATE
+    $<$<CONFIG:Release>:-O2>
     -Wall
     -Wextra
+    -Wformat-security
+    -Wnon-virtual-dtor
+    -Woverloaded-virtual
     -ffunction-sections
     -fdata-sections
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
 )
 
 # Android 15/16+ 16KB ELF page alignment, dead-code GC, and hidden static archive symbols
