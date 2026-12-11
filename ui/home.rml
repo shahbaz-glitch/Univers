@@ -24,7 +24,7 @@ body {
     padding: 2.4vw 2%;
 }
 
-/* USER CHAT BUBBLE (Calm soft neon matching panel.rml) */
+/* USER CHAT BUBBLE (Obsidian surface + calm soft neon glow matching panel & expanded input) */
 
 .chat-message {
     display: block;
@@ -68,7 +68,7 @@ body {
     word-break: break-word;
 }
 
-/* INPUT BAR (Subtle soft neon when collapsed, calm glow when expanded) */
+/* INPUT BAR (Obsidian surface + subtle soft neon border) */
 
 #input-bar {
     position: absolute;
