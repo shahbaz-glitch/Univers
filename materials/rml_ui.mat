@@ -46,9 +46,18 @@ fragment {
 
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
+
+        // Clip-mask write mode (toLinear < -0.5): solid full coverage regardless of vertex alpha,
+        // matching hardware stencil writes in RmlUi's GL3/Vulkan backends.
+        if (materialParams.toLinear < -0.5) {
+            material.baseColor = vec4(1.0);
+            return;
+        }
+
         vec4 tex = texture(materialParams_albedo, getUV0());
         vec4 premul = tex * getColor();
         float a = clamp(premul.a, 0.0, 1.0);
+
         if (materialParams.toLinear > 0.5) {
             vec3 straight = a > 0.0001 ? clamp(premul.rgb / a, 0.0, 1.0) : vec3(0.0);
             material.baseColor = vec4(srgbToLinear(straight) * a, a);
