@@ -37,23 +37,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
-#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-struct RenderDiagService {
-    uint32_t version = 2;
-    const char* (*get_short_report)() = nullptr;
-    const char* (*get_full_report)() = nullptr;
-    void (*reset_counters)() = nullptr;
-};
 
 namespace {
 
@@ -71,212 +62,6 @@ constexpr uint64_t kResourceRetireFrames   = 5;
 constexpr size_t kMaxFullResLayerTargets   = 24;
 constexpr size_t kMaxHalfResLayerTargets   = 12;
 constexpr uint32_t kIdleLayerReclaimFrames = 180;
-constexpr size_t kBakeHistoryCapacity      = 8;
-
-struct BakeRecord {
-    int id = 0;
-    uint64_t frame = 0;
-    int w = 0;
-    int h = 0;
-    int sc_on = 0;
-    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    int status = 0; // 0=PEND, 1=OK, 2=ORPHAN_SKIP, 3=FAIL
-    const char* fail_tag = "";
-    filament::Texture* tex = nullptr;
-};
-
-struct FrameDiagSnapshot {
-    int main_draws = 0;
-    int main_s = 0, main_t = 0, main_g = 0, main_fx = 0;
-    int passes = 0;
-    int pool_full = 0, pool_half = 0;
-    int active_own = 0, active_pdr = 0;
-    int same_rt_reuse = 0;
-    int slt_calls = 0;
-    int slt_draws = 0;
-    int orphan_slt_draws = 0;
-    int sc_empty_drops = 0;
-    int cm_leaked = 0;
-    int layer_leaked = 0;
-    int live_g = 0, live_t = 0, live_f = 0, live_s = 0, saved_t = 0;
-    int ret_rt = 0, ret_g = 0, ret_t = 0;
-    std::string trace;
-};
-
-struct DeepRenderDiag {
-    bool mat_ui = false;
-    bool mat_fx = false;
-    bool mat_grad = false;
-
-    uint64_t prep_frames = 0;
-    uint64_t rend_frames = 0;
-    uint64_t skipped_frames = 0;
-
-    int total_slt = 0;
-    int slt_ok = 0;
-    int slt_fail = 0;
-    int orphan_slt_total = 0;
-    int total_same_rt_reuse = 0;
-    int cap_hits = 0;
-    int pass_fails = 0;
-    int build_fails = 0;
-    int tex_fails = 0;
-    int rt_fails = 0;
-    int drop_geom = 0;
-    int drop_tex = 0;
-    int drop_clip = 0;
-    int clear_main = 0;
-    int cm_leaks_total = 0;
-    int layer_leaks_total = 0;
-    int peak_passes = 0;
-    int peak_pool = 0;
-    int peak_mi_s = 0, peak_mi_t = 0, peak_mi_g = 0, peak_mi_fx = 0;
-
-    int next_bake_id = 1;
-    std::array<BakeRecord, kBakeHistoryCapacity> bakes{};
-    size_t bake_count = 0;
-
-    FrameDiagSnapshot cur{};
-    FrameDiagSnapshot last{};
-    std::string last_bake_trace = "-";
-};
-
-DeepRenderDiag g_rdiag;
-
-void RecordBake(const BakeRecord& rec) {
-    if (g_rdiag.bake_count < kBakeHistoryCapacity) {
-        g_rdiag.bakes[g_rdiag.bake_count++] = rec;
-    } else {
-        for (size_t i = 1; i < kBakeHistoryCapacity; ++i) {
-            g_rdiag.bakes[i - 1] = g_rdiag.bakes[i];
-        }
-        g_rdiag.bakes[kBakeHistoryCapacity - 1] = rec;
-    }
-}
-
-void UpdateBakeStatus(filament::Texture* tex, int new_status) {
-    for (size_t i = g_rdiag.bake_count; i > 0; --i) {
-        BakeRecord& b = g_rdiag.bakes[i - 1];
-        if (b.tex == tex && b.status == 0) {
-            b.status = new_status;
-            if (new_status == 1) ++g_rdiag.slt_ok;
-            return;
-        }
-    }
-}
-
-const char* BakeStatusName(int s) {
-    if (s == 1) return "OK";
-    if (s == 2) return "ORPHAN_SKIP";
-    if (s == 3) return "FAIL";
-    return "PEND";
-}
-
-void TracePush(std::string& trace, const char* tok) {
-    if (trace.size() >= 320) return;
-    if (!trace.empty()) trace.push_back(' ');
-    trace += tok;
-}
-
-const char* GetShortDiagReport() {
-    static std::string out;
-    const FrameDiagSnapshot& l = g_rdiag.last;
-
-    std::string flags;
-    if (!g_rdiag.mat_ui || !g_rdiag.mat_fx || !g_rdiag.mat_grad) flags += "MAT! ";
-    if (g_rdiag.orphan_slt_total > 0) flags += "ORPHAN_SLT! ";
-    if (l.orphan_slt_draws > 0) flags += "ORPHAN_DRAW! ";
-    if (g_rdiag.slt_fail > 0) flags += "SLT_FAIL! ";
-    if (g_rdiag.cap_hits > 0) flags += "CAP! ";
-    if (g_rdiag.pass_fails > 0 || g_rdiag.build_fails > 0) flags += "PASS_FAIL! ";
-    if (g_rdiag.cm_leaks_total > 0) flags += "CM_LEAK! ";
-    if (g_rdiag.layer_leaks_total > 0) flags += "LYR_LEAK! ";
-    if (flags.empty()) flags = "ALL_OK";
-
-    std::string recent_bakes;
-    const size_t start = g_rdiag.bake_count > 4 ? g_rdiag.bake_count - 4 : 0;
-    for (size_t i = start; i < g_rdiag.bake_count; ++i) {
-        const BakeRecord& b = g_rdiag.bakes[i];
-        char item[64];
-        std::snprintf(item, sizeof(item), "#%d(%dx%d:%s%s) ",
-                      b.id, b.w, b.h, BakeStatusName(b.status), b.fail_tag);
-        recent_bakes += item;
-    }
-    if (recent_bakes.empty()) recent_bakes = "-";
-
-    char buf[1536];
-    std::snprintf(
-        buf, sizeof(buf),
-        "STATUS: %s | MAT u=%d fx=%d g=%d\n"
-        "SYNC prep=%llu rend=%llu GUARD=%llu | ORPHAN_SLT=%d draw=%d\n"
-        "SLT tot=%d ok=%d fail=%d curD=%d | SAME_RT=%d/%d\n"
-        "DRAW D=%d(s%d t%d g%d fx%d) P=%d(pk%d) pool=%dF+%dH(pk%d own%d pdr%d)\n"
-        "ERR cap=%d pF=%d bF=%d tF=%d rtF=%d dG=%d dT=%d dC=%d cmLk=%d lLk=%d\n"
-        "RES live(g%d t%d sv%d f%d s%d) ret(rt%d g%d t%d)\n"
-        "BAKES: %s",
-        flags.c_str(),
-        g_rdiag.mat_ui ? 1 : 0, g_rdiag.mat_fx ? 1 : 0, g_rdiag.mat_grad ? 1 : 0,
-        static_cast<unsigned long long>(g_rdiag.prep_frames),
-        static_cast<unsigned long long>(g_rdiag.rend_frames),
-        static_cast<unsigned long long>(g_rdiag.skipped_frames),
-        g_rdiag.orphan_slt_total, l.orphan_slt_draws,
-        g_rdiag.total_slt, g_rdiag.slt_ok, g_rdiag.slt_fail, l.slt_draws,
-        l.same_rt_reuse, g_rdiag.total_same_rt_reuse,
-        l.main_draws, l.main_s, l.main_t, l.main_g, l.main_fx,
-        l.passes, g_rdiag.peak_passes,
-        l.pool_full, l.pool_half, g_rdiag.peak_pool, l.active_own, l.active_pdr,
-        g_rdiag.cap_hits, g_rdiag.pass_fails, g_rdiag.build_fails,
-        g_rdiag.tex_fails, g_rdiag.rt_fails,
-        g_rdiag.drop_geom, g_rdiag.drop_tex, g_rdiag.drop_clip,
-        g_rdiag.cm_leaks_total, g_rdiag.layer_leaks_total,
-        l.live_g, l.live_t, l.saved_t, l.live_f, l.live_s,
-        l.ret_rt, l.ret_g, l.ret_t,
-        recent_bakes.c_str());
-    out = buf;
-    return out.c_str();
-}
-
-const char* GetFullDiagReport() {
-    static std::string out;
-    out = GetShortDiagReport();
-    out += "\nMI_PEAK s=" + std::to_string(g_rdiag.peak_mi_s) +
-           " t=" + std::to_string(g_rdiag.peak_mi_t) +
-           " g=" + std::to_string(g_rdiag.peak_mi_g) +
-           " fx=" + std::to_string(g_rdiag.peak_mi_fx) +
-           " clrM=" + std::to_string(g_rdiag.clear_main) + "\n";
-
-    out += "BAKE_HIST:\n";
-    for (size_t i = 0; i < g_rdiag.bake_count; ++i) {
-        const BakeRecord& b = g_rdiag.bakes[i];
-        char line[128];
-        std::snprintf(line, sizeof(line),
-                      "  #%d f=%llu %dx%d sc=%d(%d,%d,%d,%d) -> %s%s\n",
-                      b.id, static_cast<unsigned long long>(b.frame),
-                      b.w, b.h, b.sc_on, b.x0, b.y0, b.x1, b.y1,
-                      BakeStatusName(b.status), b.fail_tag);
-        out += line;
-    }
-    out += "LAST_BAKE_TRACE: " + g_rdiag.last_bake_trace + "\n";
-    out += "LIVE_TRACE: " + (g_rdiag.last.trace.empty() ? std::string("-") : g_rdiag.last.trace);
-    return out.c_str();
-}
-
-void ResetDiagCounters() {
-    const bool ui = g_rdiag.mat_ui;
-    const bool fx = g_rdiag.mat_fx;
-    const bool gr = g_rdiag.mat_grad;
-    g_rdiag = DeepRenderDiag{};
-    g_rdiag.mat_ui = ui;
-    g_rdiag.mat_fx = fx;
-    g_rdiag.mat_grad = gr;
-}
-
-RenderDiagService g_render_diag_service{
-    2,
-    &GetShortDiagReport,
-    &GetFullDiagReport,
-    &ResetDiagCounters
-};
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -304,6 +89,9 @@ std::vector<uint8_t> ReadSdlAssetBytes(const char* path, bool log_missing = true
     SDL_CloseIO(io);
 
     if (read_bytes != data.size()) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "RmlFilament: short read on '%s' (%zu/%zu bytes).",
+                     path, read_bytes, data.size());
         return {};
     }
     return data;
@@ -388,6 +176,7 @@ void BakeGradientLut(
         return;
     }
 
+    // RmlUi 6.3 normalizes percent stops to [0..1]; pixel stops divide by gradient length.
     auto stop_pos = [grad_length](const Rml::ColorStop& s) -> float {
         if (s.position.unit == Rml::Unit::PX && grad_length > 1e-5f) {
             return s.position.number / grad_length;
@@ -492,16 +281,19 @@ public:
     struct DrawCommand {
         DrawKind kind = DrawKind::UiGeometry;
 
+        // UiGeometry & GradientGeometry fields
         CompiledGeometry* geometry = nullptr;
         filament::Texture* texture = nullptr;
         filament::math::mat4f transform{};
         Rml::Vector2f translation{0.0f, 0.0f};
         bool mask_write = false;
 
+        // GradientGeometry fields
         filament::math::float4 grad_geom{0.0f, 0.0f, 1.0f, 0.0f};
         filament::math::float4 grad_params{0.0f, 0.0f, 0.0f, 0.0f};
         filament::math::float4 stop_range{0.0f, 1.0f, 0.0f, 0.0f};
 
+        // EffectQuad fields
         filament::Texture* mask_texture = nullptr;
         int src_target_idx = -1;
         int mask_target_idx = -1;
@@ -514,6 +306,7 @@ public:
         filament::math::mat4f color_matrix{};
         filament::math::float4 color_offset{0.0f, 0.0f, 0.0f, 0.0f};
 
+        // Shared scissor
         bool scissor_enabled = false;
         Rml::Rectanglei scissor_region{};
     };
@@ -536,7 +329,6 @@ public:
         uint32_t height = 0;
         int owner_refs = 0;
         int pending_draw_refs = 0;
-        bool acquired_this_frame = false;
     };
 
     struct OffscreenPassNode {
@@ -593,6 +385,13 @@ public:
             "materials/rml_ui.filamat",
             "materials/Rml_ui.filamat"
         });
+        if (m_material == nullptr) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to build rml_ui material.");
+            Shutdown();
+            return false;
+        }
+
         m_effect_material = LoadFirstMaterialAsset({
             "materials/rml_effect.filamat",
             "materials/Rml_effect.filamat"
@@ -601,24 +400,31 @@ public:
             "materials/rml_gradient.filamat",
             "materials/Rml_gradient.filamat"
         });
-
-        g_rdiag.mat_ui   = (m_material != nullptr);
-        g_rdiag.mat_fx   = (m_effect_material != nullptr);
-        g_rdiag.mat_grad = (m_gradient_material != nullptr);
-
-        if (m_material == nullptr) {
-            Shutdown();
-            return false;
-        }
-
         m_clear_skybox = filament::Skybox::Builder()
             .color({0.0f, 0.0f, 0.0f, 0.0f})
             .build(*m_engine);
 
         m_layers_supported = (m_effect_material != nullptr && m_clear_skybox != nullptr);
+        if (!m_layers_supported) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_effect.filamat missing; offscreen layers disabled.");
+        }
+        if (m_gradient_material == nullptr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rml_gradient.filamat missing; CSS gradients disabled.");
+        }
 
         m_white_texture = CreateTextureFromRGBA(kWhitePixel, 1, 1);
-        if (m_white_texture == nullptr || !CreateUnitQuad()) {
+        if (m_white_texture == nullptr) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to create 1x1 white texture.");
+            Shutdown();
+            return false;
+        }
+
+        if (!CreateUnitQuad()) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to create unit quad geometry.");
             Shutdown();
             return false;
         }
@@ -647,6 +453,8 @@ public:
 
         if (m_ui_scene == nullptr || m_ui_view == nullptr ||
             m_ui_camera == nullptr || m_color_grading == nullptr || !entities_ok) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: failed to allocate Filament UI scene/view/camera.");
             Shutdown();
             return false;
         }
@@ -690,10 +498,14 @@ public:
         DestroyAllLayerTargets();
         ForceFlushAllRetired();
 
-        for (CompiledShader* shader : m_live_shaders) delete shader;
+        for (CompiledShader* shader : m_live_shaders) {
+            delete shader;
+        }
         m_live_shaders.clear();
 
-        for (CompiledFilter* filter : m_live_filters) delete filter;
+        for (CompiledFilter* filter : m_live_filters) {
+            delete filter;
+        }
         m_live_filters.clear();
 
         for (CompiledGeometry* geom : m_live_geometries) {
@@ -706,22 +518,42 @@ public:
         m_live_geometries.clear();
 
         for (filament::Texture* tex : m_live_textures) {
-            if (tex != nullptr) m_engine->destroy(tex);
+            if (tex != nullptr) {
+                m_engine->destroy(tex);
+            }
         }
         m_live_textures.clear();
-        m_saved_textures.clear();
-        m_pending_bake_textures.clear();
-        m_orphaned_saved_textures.clear();
 
-        if (m_unit_quad.vb != nullptr) { m_engine->destroy(m_unit_quad.vb); m_unit_quad.vb = nullptr; }
-        if (m_unit_quad.ib != nullptr) { m_engine->destroy(m_unit_quad.ib); m_unit_quad.ib = nullptr; }
+        if (m_unit_quad.vb != nullptr) {
+            m_engine->destroy(m_unit_quad.vb);
+            m_unit_quad.vb = nullptr;
+        }
+        if (m_unit_quad.ib != nullptr) {
+            m_engine->destroy(m_unit_quad.ib);
+            m_unit_quad.ib = nullptr;
+        }
         m_unit_quad.index_count = 0;
 
-        if (m_white_texture != nullptr) { m_engine->destroy(m_white_texture); m_white_texture = nullptr; }
-        if (m_clear_skybox != nullptr) { m_engine->destroy(m_clear_skybox); m_clear_skybox = nullptr; }
-        if (m_gradient_material != nullptr) { m_engine->destroy(m_gradient_material); m_gradient_material = nullptr; }
-        if (m_effect_material != nullptr) { m_engine->destroy(m_effect_material); m_effect_material = nullptr; }
-        if (m_material != nullptr) { m_engine->destroy(m_material); m_material = nullptr; }
+        if (m_white_texture != nullptr) {
+            m_engine->destroy(m_white_texture);
+            m_white_texture = nullptr;
+        }
+        if (m_clear_skybox != nullptr) {
+            m_engine->destroy(m_clear_skybox);
+            m_clear_skybox = nullptr;
+        }
+        if (m_gradient_material != nullptr) {
+            m_engine->destroy(m_gradient_material);
+            m_gradient_material = nullptr;
+        }
+        if (m_effect_material != nullptr) {
+            m_engine->destroy(m_effect_material);
+            m_effect_material = nullptr;
+        }
+        if (m_material != nullptr) {
+            m_engine->destroy(m_material);
+            m_material = nullptr;
+        }
 
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             if (!m_ui_renderables[s].isNull()) {
@@ -730,11 +562,26 @@ public:
             }
         }
 
-        if (m_ui_view != nullptr) { m_engine->destroy(m_ui_view); m_ui_view = nullptr; }
-        if (m_color_grading != nullptr) { m_engine->destroy(m_color_grading); m_color_grading = nullptr; }
-        if (m_ui_camera != nullptr) { m_engine->destroyCameraComponent(m_ui_camera_entity); m_ui_camera = nullptr; }
-        if (!m_ui_camera_entity.isNull()) { utils::EntityManager::get().destroy(m_ui_camera_entity); m_ui_camera_entity = {}; }
-        if (m_ui_scene != nullptr) { m_engine->destroy(m_ui_scene); m_ui_scene = nullptr; }
+        if (m_ui_view != nullptr) {
+            m_engine->destroy(m_ui_view);
+            m_ui_view = nullptr;
+        }
+        if (m_color_grading != nullptr) {
+            m_engine->destroy(m_color_grading);
+            m_color_grading = nullptr;
+        }
+        if (m_ui_camera != nullptr) {
+            m_engine->destroyCameraComponent(m_ui_camera_entity);
+            m_ui_camera = nullptr;
+        }
+        if (!m_ui_camera_entity.isNull()) {
+            utils::EntityManager::get().destroy(m_ui_camera_entity);
+            m_ui_camera_entity = {};
+        }
+        if (m_ui_scene != nullptr) {
+            m_engine->destroy(m_ui_scene);
+            m_ui_scene = nullptr;
+        }
 
         m_main_draws.clear();
         m_clip_content_draws.clear();
@@ -770,7 +617,6 @@ public:
         m_main_draws.shrink_to_fit();
         m_clip_content_draws.clear();
         m_clip_content_draws.shrink_to_fit();
-        m_pending_bake_textures.clear();
         m_idle_layer_frames = 0;
         m_rendered_since_prep = true;
     }
@@ -794,7 +640,6 @@ public:
                 }
                 m_main_draws.clear();
                 m_clip_content_draws.clear();
-                m_pending_bake_textures.clear();
                 InvalidateMaskFilterReferences();
                 DestroyAllLayerTargets();
                 m_idle_layer_frames = 0;
@@ -816,22 +661,18 @@ public:
         }
     }
 
+    // Must run strictly BEFORE filament::Renderer::beginFrame().
     void PrepareFrame(Rml::Context* ctx) {
         if (m_engine == nullptr || ctx == nullptr) {
             return;
         }
 
-        // CRITICAL VSYNC / BAKE GUARD:
-        // Never overwrite an unrendered prepared frame when Filament's beginFrame()
-        // skipped rendering. Overwriting it would destroy queued offscreen
-        // SaveLayerAsTexture() bake passes before the GPU executes them, leaving
-        // RmlUi's cached box-shadow textures permanently blank/transparent.
+        // Preserve queued offscreen SaveLayerAsTexture() bake passes until Filament
+        // actually executes Render() on a non-skipped vsync frame.
         if (!m_rendered_since_prep) {
-            ++g_rdiag.skipped_frames;
             return;
         }
 
-        ++g_rdiag.prep_frames;
         DetachActiveRenderableFromScene();
 
         ++m_frame_counter;
@@ -843,13 +684,14 @@ public:
         RetireStaleMaterialInstances(m_frame_slot);
         FlushReadyRetiredResources();
 
+        // Release previous frame's main-view draw references; long-lived MaskImage owner_refs stay intact.
         ReleaseDrawRefs(m_main_draws);
         m_main_draws.clear();
         for (LayerTarget& lt : m_layer_pool) {
             lt.pending_draw_refs = 0;
-            lt.acquired_this_frame = false;
         }
 
+        // Non-blocking VRAM reclamation when offscreen layers stay idle.
         if (!m_used_layers_this_frame && !m_layer_pool.empty()) {
             if (++m_idle_layer_frames >= kIdleLayerReclaimFrames) {
                 TryReclaimIdleLayerTargets();
@@ -880,20 +722,10 @@ public:
         m_scissor_region = {};
         m_current_transform = filament::math::mat4f();
 
-        g_rdiag.cur = FrameDiagSnapshot{};
-
         ctx->Update();
         ctx->Render();
 
-        if (m_clip_mask_enabled) {
-            g_rdiag.cur.cm_leaked = 1;
-            ++g_rdiag.cm_leaks_total;
-        }
-        if (m_layer_stack.size() > 1) {
-            g_rdiag.cur.layer_leaked = static_cast<int>(m_layer_stack.size() - 1);
-            g_rdiag.layer_leaks_total += g_rdiag.cur.layer_leaked;
-        }
-
+        // Finalize any open clip-mask state and release per-frame layer ownership cleanly.
         FlushPendingClipContent();
         if (m_clip_mask_target_idx >= 0) {
             ReleaseTargetRef(m_clip_mask_target_idx);
@@ -918,51 +750,11 @@ public:
         if (m_renderable_built[m_frame_slot] || m_active_pass_count[m_frame_slot] > 0) {
             m_in_scene_slot = static_cast<int>(m_frame_slot);
         }
-
-        g_rdiag.cur.main_draws = static_cast<int>(m_main_draws.size());
-        for (const DrawCommand& c : m_main_draws) {
-            if (c.kind == DrawKind::EffectQuad) ++g_rdiag.cur.main_fx;
-            else if (c.kind == DrawKind::GradientGeometry) ++g_rdiag.cur.main_g;
-            else if (c.texture != nullptr) ++g_rdiag.cur.main_t;
-            else ++g_rdiag.cur.main_s;
-        }
-        g_rdiag.cur.passes = static_cast<int>(m_active_pass_count[m_frame_slot]);
-        for (const LayerTarget& lt : m_layer_pool) {
-            if (lt.width == static_cast<uint32_t>(m_width) &&
-                lt.height == static_cast<uint32_t>(m_height)) {
-                ++g_rdiag.cur.pool_full;
-            } else {
-                ++g_rdiag.cur.pool_half;
-            }
-            if (lt.owner_refs > 0) ++g_rdiag.cur.active_own;
-            if (lt.pending_draw_refs > 0) ++g_rdiag.cur.active_pdr;
-        }
-        g_rdiag.cur.live_g  = static_cast<int>(m_live_geometries.size());
-        g_rdiag.cur.live_t  = static_cast<int>(m_live_textures.size());
-        g_rdiag.cur.saved_t = static_cast<int>(m_saved_textures.size());
-        g_rdiag.cur.live_f  = static_cast<int>(m_live_filters.size());
-        g_rdiag.cur.live_s  = static_cast<int>(m_live_shaders.size());
-        g_rdiag.cur.ret_rt  = static_cast<int>(m_retired_render_targets.size());
-        g_rdiag.cur.ret_g   = static_cast<int>(m_retired_geometries.size());
-        g_rdiag.cur.ret_t   = static_cast<int>(m_retired_textures.size());
-
-        g_rdiag.peak_passes = std::max(g_rdiag.peak_passes, g_rdiag.cur.passes);
-        g_rdiag.peak_pool   = std::max(g_rdiag.peak_pool, static_cast<int>(m_layer_pool.size()));
-        g_rdiag.peak_mi_s   = std::max(g_rdiag.peak_mi_s, static_cast<int>(m_solid_used_in_slot));
-        g_rdiag.peak_mi_t   = std::max(g_rdiag.peak_mi_t, static_cast<int>(m_textured_used_in_slot));
-        g_rdiag.peak_mi_g   = std::max(g_rdiag.peak_mi_g, static_cast<int>(m_gradient_used_in_slot));
-        g_rdiag.peak_mi_fx  = std::max(g_rdiag.peak_mi_fx, static_cast<int>(m_effect_used_in_slot));
-
-        if (g_rdiag.cur.slt_calls > 0) {
-            g_rdiag.last_bake_trace = g_rdiag.cur.trace;
-        }
-        g_rdiag.last = g_rdiag.cur;
     }
 
+    // Must ONLY submit renderer->render(view) calls — zero mutations inside beginFrame().
     void Render(filament::Renderer* renderer) {
         m_rendered_since_prep = true;
-        ++g_rdiag.rend_frames;
-
         if (renderer == nullptr || m_in_scene_slot < 0) {
             return;
         }
@@ -976,17 +768,14 @@ public:
             }
         }
 
-        if (!m_pending_bake_textures.empty()) {
-            for (filament::Texture* t : m_pending_bake_textures) {
-                UpdateBakeStatus(t, 1);
-            }
-            m_pending_bake_textures.clear();
-        }
-
         if (m_ui_view != nullptr && m_renderable_built[slot]) {
             renderer->render(m_ui_view);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Core Geometry, Textures, Scissor & Transform
+    // -------------------------------------------------------------------------
 
     Rml::CompiledGeometryHandle CompileGeometry(
         Rml::Span<const Rml::Vertex> vertices,
@@ -1075,7 +864,6 @@ public:
 
         auto* geom = reinterpret_cast<CompiledGeometry*>(geometry);
         if (m_live_geometries.find(geom) == m_live_geometries.end()) {
-            ++g_rdiag.drop_geom;
             return;
         }
 
@@ -1083,20 +871,12 @@ public:
         if (texture != 0) {
             auto* candidate = reinterpret_cast<filament::Texture*>(texture);
             if (m_live_textures.find(candidate) == m_live_textures.end()) {
-                ++g_rdiag.drop_tex;
                 return;
             }
             tex = candidate;
-            if (m_saved_textures.find(tex) != m_saved_textures.end()) {
-                ++g_rdiag.cur.slt_draws;
-            }
-            if (m_orphaned_saved_textures.find(tex) != m_orphaned_saved_textures.end()) {
-                ++g_rdiag.cur.orphan_slt_draws;
-            }
         }
 
         if (IsScissorEmpty()) {
-            ++g_rdiag.cur.sc_empty_drops;
             return;
         }
 
@@ -1144,7 +924,12 @@ public:
         if (pixels == nullptr || w <= 0 || h <= 0 ||
             static_cast<uint32_t>(w) > kMaxTextureDim ||
             static_cast<uint32_t>(h) > kMaxTextureDim) {
-            if (pixels != nullptr) stbi_image_free(pixels);
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: failed to decode '%s' (%dx%d).",
+                        source.c_str(), w, h);
+            if (pixels != nullptr) {
+                stbi_image_free(pixels);
+            }
             return 0;
         }
 
@@ -1206,8 +991,6 @@ public:
             return;
         }
         auto* tex = reinterpret_cast<filament::Texture*>(texture);
-        m_saved_textures.erase(tex);
-        m_orphaned_saved_textures.erase(tex);
         if (m_live_textures.erase(tex) > 0) {
             m_retired_textures.push_back(
                 RetiredTexture{tex, m_frame_counter + kResourceRetireFrames});
@@ -1225,6 +1008,10 @@ public:
     void SetTransform(const Rml::Matrix4f* transform) override {
         m_current_transform = ToFilamentMat4(transform);
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Global Clip Mask (Set, SetInverse, Intersect)
+    // -------------------------------------------------------------------------
 
     void EnableClipMask(bool enable) override {
         if (!m_layers_supported || m_engine == nullptr) {
@@ -1254,6 +1041,7 @@ public:
 
         FlushPendingClipContent();
 
+        // Solid mask-write mode ignores vertex alpha (exact hardware stencil behavior).
         DrawCommand geom_cmd{};
         geom_cmd.kind = DrawKind::UiGeometry;
         geom_cmd.geometry = geom;
@@ -1272,7 +1060,6 @@ public:
             m_clip_mask_target_idx < 0) {
             const int new_mask_idx = AcquireLayerTarget(uw, uh);
             if (new_mask_idx < 0) {
-                ++g_rdiag.drop_clip;
                 return;
             }
             std::vector<DrawCommand> draws;
@@ -1291,9 +1078,9 @@ public:
             return;
         }
 
+        // ClipMaskOperation::Intersect
         const int geom_idx = AcquireLayerTarget(uw, uh);
         if (geom_idx < 0) {
-            ++g_rdiag.drop_clip;
             return;
         }
         {
@@ -1310,7 +1097,6 @@ public:
         const int combined_idx = AcquireLayerTarget(uw, uh);
         if (combined_idx < 0) {
             ReleaseTargetRef(geom_idx);
-            ++g_rdiag.drop_clip;
             return;
         }
         {
@@ -1338,6 +1124,10 @@ public:
         m_clip_mask_target_idx = combined_idx;
         m_clip_mask_inverted = false;
     }
+
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — CSS Gradients (linear, radial, conic + repeating)
+    // -------------------------------------------------------------------------
 
     Rml::CompiledShaderHandle CompileShader(
         const Rml::String& name,
@@ -1439,7 +1229,6 @@ public:
         }
 
         if (IsScissorEmpty()) {
-            ++g_rdiag.cur.sc_empty_drops;
             return;
         }
 
@@ -1472,6 +1261,10 @@ public:
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Rml::RenderInterface — Full Offscreen Layers, Blur, Mask & Filters
+    // -------------------------------------------------------------------------
+
     Rml::LayerHandle PushLayer() override {
         if (!m_layers_supported || m_engine == nullptr) {
             return 0;
@@ -1482,7 +1275,6 @@ public:
         const int target_idx = AcquireLayerTarget(
             static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
         if (target_idx < 0) {
-            TracePush(g_rdiag.cur.trace, "PL:FAIL");
             return 0;
         }
 
@@ -1493,10 +1285,6 @@ public:
         rec.flushed_once = false;
         m_layer_records.push_back(std::move(rec));
         m_layer_stack.push_back(handle);
-
-        char buf[24];
-        std::snprintf(buf, sizeof(buf), "PL(%d:t%d)", static_cast<int>(handle), target_idx);
-        TracePush(g_rdiag.cur.trace, buf);
         return handle;
     }
 
@@ -1510,10 +1298,6 @@ public:
         const Rml::LayerHandle popped = m_layer_stack.back();
         m_layer_stack.pop_back();
 
-        char buf[20];
-        std::snprintf(buf, sizeof(buf), "POP(%d)", static_cast<int>(popped));
-        TracePush(g_rdiag.cur.trace, buf);
-
         if (LayerRecord* rec = FindLayerRecord(popped)) {
             ReleaseDrawRefs(rec->pending_draws);
             rec->pending_draws.clear();
@@ -1525,23 +1309,7 @@ public:
     }
 
     Rml::TextureHandle SaveLayerAsTexture() override {
-        auto log_fail = [&](const char* tag, int x0, int y0, int x1, int y1) {
-            ++g_rdiag.slt_fail;
-            BakeRecord rec{};
-            rec.id = g_rdiag.next_bake_id++;
-            rec.frame = g_rdiag.prep_frames;
-            rec.w = x1 - x0;
-            rec.h = y1 - y0;
-            rec.sc_on = m_scissor_enabled ? 1 : 0;
-            rec.x0 = x0; rec.y0 = y0; rec.x1 = x1; rec.y1 = y1;
-            rec.status = 3;
-            rec.fail_tag = tag;
-            RecordBake(rec);
-            TracePush(g_rdiag.cur.trace, tag);
-        };
-
         if (!m_layers_supported || m_engine == nullptr) {
-            log_fail(":no_lyr", 0, 0, 0, 0);
             return 0;
         }
 
@@ -1549,12 +1317,10 @@ public:
 
         const Rml::LayerHandle active = CurrentLayerHandle();
         if (active == 0) {
-            log_fail(":l0", 0, 0, 0, 0);
             return 0;
         }
         LayerRecord* rec = FindLayerRecord(active);
         if (rec == nullptr || !FlushLayer(*rec)) {
-            log_fail(":flush", 0, 0, 0, 0);
             return 0;
         }
 
@@ -1570,14 +1336,12 @@ public:
         if (bw <= 0 || bh <= 0 ||
             static_cast<uint32_t>(bw) > kMaxTextureDim ||
             static_cast<uint32_t>(bh) > kMaxTextureDim) {
-            log_fail(":bounds", x0, y0, x1, y1);
             return 0;
         }
 
         filament::Texture* saved_tex = CreateRenderableTexture(
             static_cast<uint32_t>(bw), static_cast<uint32_t>(bh));
         if (saved_tex == nullptr) {
-            log_fail(":tex", x0, y0, x1, y1);
             return 0;
         }
 
@@ -1585,9 +1349,7 @@ public:
             .texture(filament::RenderTarget::AttachmentPoint::COLOR, saved_tex)
             .build(*m_engine);
         if (copy_rt == nullptr) {
-            ++g_rdiag.rt_fails;
             m_engine->destroy(saved_tex);
-            log_fail(":rt", x0, y0, x1, y1);
             return 0;
         }
 
@@ -1610,31 +1372,10 @@ public:
         if (!EmitOffscreenPass(copy_rt, bw, bh, pass_draws)) {
             m_engine->destroy(copy_rt);
             m_engine->destroy(saved_tex);
-            log_fail(":pass", x0, y0, x1, y1);
             return 0;
         }
 
-        ++g_rdiag.cur.slt_calls;
-        ++g_rdiag.total_slt;
-
-        BakeRecord brec{};
-        brec.id = g_rdiag.next_bake_id++;
-        brec.frame = g_rdiag.prep_frames;
-        brec.w = bw;
-        brec.h = bh;
-        brec.sc_on = m_scissor_enabled ? 1 : 0;
-        brec.x0 = x0; brec.y0 = y0; brec.x1 = x1; brec.y1 = y1;
-        brec.status = 0;
-        brec.tex = saved_tex;
-        RecordBake(brec);
-
-        char tbuf[32];
-        std::snprintf(tbuf, sizeof(tbuf), "SLT(#%d:%dx%d)", brec.id, bw, bh);
-        TracePush(g_rdiag.cur.trace, tbuf);
-
         m_live_textures.insert(saved_tex);
-        m_saved_textures.insert(saved_tex);
-        m_pending_bake_textures.push_back(saved_tex);
         m_retired_render_targets.push_back(
             RetiredRenderTarget{copy_rt, saved_tex, m_frame_counter + kResourceRetireFrames});
 
@@ -1834,11 +1575,13 @@ public:
         const uint32_t uh = static_cast<uint32_t>(m_height);
         const filament::math::float4 full_uv{0.0f, 1.0f, 1.0f, -1.0f};
 
+        // Global clip-mask applies to destination compositing across all layers (RmlUi 6.3 spec).
         const bool dst_clipped =
             m_clip_mask_enabled &&
             m_clip_mask_target_idx >= 0 &&
             blend_mode == Rml::BlendMode::Blend;
 
+        // Fast path: single MaskImage compositing directly onto destination (when unclipped).
         if (!dst_clipped &&
             active_filters.size() == 1 &&
             active_filters[0]->kind == FilterKind::MaskImage &&
@@ -1855,7 +1598,6 @@ public:
 
             if (destination == 0) {
                 if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
-                    ++g_rdiag.clear_main;
                     ReleaseDrawRefs(m_main_draws);
                     m_main_draws.clear();
                 }
@@ -1870,6 +1612,7 @@ public:
             return;
         }
 
+        // Run filter chain unclipped/unscissored on source; scissor & clip-mask apply on final composite.
         for (const CompiledFilter* f : active_filters) {
             filament::Texture* cur_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
             int next_idx = -1;
@@ -1927,6 +1670,7 @@ public:
 
         filament::Texture* final_tex = m_layer_pool[static_cast<size_t>(cur_idx)].texture;
 
+        // Direct clip-masked composite onto destination (zero extra full-res copy pass).
         if (dst_clipped) {
             DrawCommand cmd = MakeMaskEffectCommand(
                 final_tex,
@@ -1952,7 +1696,6 @@ public:
 
         if (destination == 0) {
             if (blend_mode == Rml::BlendMode::Replace && !m_scissor_enabled) {
-                ++g_rdiag.clear_main;
                 ReleaseDrawRefs(m_main_draws);
                 m_main_draws.clear();
             }
@@ -2124,7 +1867,6 @@ private:
         const int content_idx = AcquireLayerTarget(
             static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
         if (content_idx < 0) {
-            ++g_rdiag.drop_clip;
             ReleaseDrawRefs(draws);
             return;
         }
@@ -2135,7 +1877,6 @@ private:
         ReleaseDrawRefs(draws);
 
         if (!emitted) {
-            ++g_rdiag.drop_clip;
             ReleaseTargetRef(content_idx);
             return;
         }
@@ -2309,11 +2050,6 @@ private:
                 ++matching_count;
                 if (lt.owner_refs == 0 && lt.pending_draw_refs == 0 &&
                     lt.texture != nullptr && lt.render_target != nullptr) {
-                    if (lt.acquired_this_frame) {
-                        ++g_rdiag.cur.same_rt_reuse;
-                        ++g_rdiag.total_same_rt_reuse;
-                    }
-                    lt.acquired_this_frame = true;
                     lt.owner_refs = 1;
                     return static_cast<int>(i);
                 }
@@ -2325,7 +2061,9 @@ private:
              req_h == static_cast<uint32_t>(m_height));
         const size_t max_allowed = is_full_res ? kMaxFullResLayerTargets : kMaxHalfResLayerTargets;
         if (matching_count >= max_allowed) {
-            ++g_rdiag.cap_hits;
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: layer target cap (%zu) reached for %ux%u.",
+                        max_allowed, req_w, req_h);
             return -1;
         }
 
@@ -2337,13 +2075,12 @@ private:
             .texture(filament::RenderTarget::AttachmentPoint::COLOR, tex)
             .build(*m_engine);
         if (rt == nullptr) {
-            ++g_rdiag.rt_fails;
             m_engine->destroy(tex);
             return -1;
         }
 
         m_layer_textures.insert(tex);
-        m_layer_pool.push_back(LayerTarget{tex, rt, req_w, req_h, 1, 0, true});
+        m_layer_pool.push_back(LayerTarget{tex, rt, req_w, req_h, 1, 0});
         return static_cast<int>(m_layer_pool.size() - 1);
     }
 
@@ -2683,13 +2420,11 @@ private:
         int view_h,
         const std::vector<DrawCommand>& draws) {
         if (target_rt == nullptr || view_w <= 0 || view_h <= 0) {
-            ++g_rdiag.pass_fails;
             return false;
         }
 
         OffscreenPassNode* node = AcquirePassNode();
         if (node == nullptr) {
-            ++g_rdiag.pass_fails;
             return false;
         }
 
@@ -2705,7 +2440,6 @@ private:
 
         if (!draws.empty()) {
             if (!BuildRenderable(node->renderable, draws, view_w, view_h, false)) {
-                ++g_rdiag.pass_fails;
                 return false;
             }
             node->renderable_built = true;
@@ -2757,7 +2491,8 @@ private:
             !EnsureTexturedPool(m_frame_slot, m_textured_used_in_slot + need_textured) ||
             !EnsureGradientPool(m_frame_slot, m_gradient_used_in_slot + need_gradient) ||
             !EnsureEffectPool(m_frame_slot, m_effect_used_in_slot + need_effect)) {
-            ++g_rdiag.build_fails;
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: MaterialInstance pool allocation failed.");
             return false;
         }
 
@@ -2881,7 +2616,8 @@ private:
 
         if (builder.build(*m_engine, entity) !=
             filament::RenderableManager::Builder::Result::Success) {
-            ++g_rdiag.build_fails;
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: RenderableManager::Builder::build failed.");
             return false;
         }
         return true;
@@ -2909,7 +2645,6 @@ private:
             .build(*m_engine);
 
         if (tex == nullptr) {
-            ++g_rdiag.tex_fails;
             delete[] copy;
             return nullptr;
         }
@@ -2932,7 +2667,7 @@ private:
             return nullptr;
         }
 
-        filament::Texture* tex = filament::Texture::Builder()
+        return filament::Texture::Builder()
             .width(w)
             .height(h)
             .levels(1)
@@ -2941,10 +2676,6 @@ private:
             .usage(filament::Texture::Usage::COLOR_ATTACHMENT |
                    filament::Texture::Usage::SAMPLEABLE)
             .build(*m_engine);
-        if (tex == nullptr) {
-            ++g_rdiag.tex_fails;
-        }
-        return tex;
     }
 
     void DetachActiveRenderableFromScene() {
@@ -2991,18 +2722,32 @@ private:
             return;
         }
         for (OffscreenPassNode& node : m_pass_nodes[slot]) {
-            if (node.scene != nullptr) node.scene->setSkybox(nullptr);
-            if (!node.renderable.isNull()) utils::EntityManager::get().destroy(node.renderable);
-            if (node.view != nullptr) m_engine->destroy(node.view);
-            if (node.camera != nullptr) m_engine->destroyCameraComponent(node.camera_entity);
-            if (!node.camera_entity.isNull()) utils::EntityManager::get().destroy(node.camera_entity);
-            if (node.scene != nullptr) m_engine->destroy(node.scene);
+            if (node.scene != nullptr) {
+                node.scene->setSkybox(nullptr);
+            }
+            if (!node.renderable.isNull()) {
+                utils::EntityManager::get().destroy(node.renderable);
+            }
+            if (node.view != nullptr) {
+                m_engine->destroy(node.view);
+            }
+            if (node.camera != nullptr) {
+                m_engine->destroyCameraComponent(node.camera_entity);
+            }
+            if (!node.camera_entity.isNull()) {
+                utils::EntityManager::get().destroy(node.camera_entity);
+            }
+            if (node.scene != nullptr) {
+                m_engine->destroy(node.scene);
+            }
         }
         m_pass_nodes[slot].clear();
     }
 
     void DestroyEffectPool(size_t slot) {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
         for (EffectMiSlot& entry : m_effect_mi_pools[slot]) {
             if (entry.mi != nullptr) m_engine->destroy(entry.mi);
         }
@@ -3010,7 +2755,9 @@ private:
     }
 
     void DestroyAllMaterialInstancePools() {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
         for (size_t s = 0; s < kFrameRingSize; ++s) {
             for (filament::MaterialInstance* mi : m_solid_mi_pools[s]) {
                 if (mi != nullptr) m_engine->destroy(mi);
@@ -3032,7 +2779,9 @@ private:
     }
 
     void DestroyAllLayerTargets() {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
         for (LayerTarget& lt : m_layer_pool) {
             if (lt.render_target != nullptr) m_engine->destroy(lt.render_target);
             if (lt.texture != nullptr) m_engine->destroy(lt.texture);
@@ -3042,7 +2791,9 @@ private:
     }
 
     void RetireStaleMaterialInstances(size_t slot) {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
 
         auto retire_textured = [this](std::vector<TexturedMiSlot>& pool) {
             std::erase_if(pool, [this](const TexturedMiSlot& entry) {
@@ -3087,16 +2838,24 @@ private:
     }
 
     void FlushReadyRetiredResources() {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
 
         std::erase_if(m_retired_render_targets, [this](const RetiredRenderTarget& item) {
-            if (m_frame_counter < item.destroy_after_frame) return false;
-            if (item.rt != nullptr) m_engine->destroy(item.rt);
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
+            }
+            if (item.rt != nullptr) {
+                m_engine->destroy(item.rt);
+            }
             return true;
         });
 
         std::erase_if(m_retired_geometries, [this](const RetiredGeometry& item) {
-            if (m_frame_counter < item.destroy_after_frame) return false;
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
+            }
             if (item.geom != nullptr) {
                 if (item.geom->vb != nullptr) m_engine->destroy(item.geom->vb);
                 if (item.geom->ib != nullptr) m_engine->destroy(item.geom->ib);
@@ -3106,15 +2865,23 @@ private:
         });
 
         std::erase_if(m_retired_textures, [this](const RetiredTexture& item) {
-            if (m_frame_counter < item.destroy_after_frame) return false;
-            if (item.tex != nullptr && IsTextureStillReferenced(item.tex)) return false;
-            if (item.tex != nullptr) m_engine->destroy(item.tex);
+            if (m_frame_counter < item.destroy_after_frame) {
+                return false;
+            }
+            if (item.tex != nullptr && IsTextureStillReferenced(item.tex)) {
+                return false;
+            }
+            if (item.tex != nullptr) {
+                m_engine->destroy(item.tex);
+            }
             return true;
         });
     }
 
     void ForceFlushAllRetired() {
-        if (m_engine == nullptr) return;
+        if (m_engine == nullptr) {
+            return;
+        }
 
         for (RetiredRenderTarget& item : m_retired_render_targets) {
             if (item.rt != nullptr) m_engine->destroy(item.rt);
@@ -3138,7 +2905,9 @@ private:
 
     bool EnsureSolidPool(size_t slot, size_t count) {
         auto& pool = m_solid_mi_pools[slot];
-        if (pool.size() >= count) return true;
+        if (pool.size() >= count) {
+            return true;
+        }
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_material->createInstance();
@@ -3151,7 +2920,9 @@ private:
 
     bool EnsureTexturedPool(size_t slot, size_t count) {
         auto& pool = m_textured_mi_pools[slot];
-        if (pool.size() >= count) return true;
+        if (pool.size() >= count) {
+            return true;
+        }
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_material->createInstance();
@@ -3162,10 +2933,16 @@ private:
     }
 
     bool EnsureGradientPool(size_t slot, size_t count) {
-        if (count == 0) return true;
-        if (m_gradient_material == nullptr) return false;
+        if (count == 0) {
+            return true;
+        }
+        if (m_gradient_material == nullptr) {
+            return false;
+        }
         auto& pool = m_gradient_mi_pools[slot];
-        if (pool.size() >= count) return true;
+        if (pool.size() >= count) {
+            return true;
+        }
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_gradient_material->createInstance();
@@ -3176,10 +2953,16 @@ private:
     }
 
     bool EnsureEffectPool(size_t slot, size_t count) {
-        if (count == 0) return true;
-        if (m_effect_material == nullptr) return false;
+        if (count == 0) {
+            return true;
+        }
+        if (m_effect_material == nullptr) {
+            return false;
+        }
         auto& pool = m_effect_mi_pools[slot];
-        if (pool.size() >= count) return true;
+        if (pool.size() >= count) {
+            return true;
+        }
         pool.reserve(count);
         while (pool.size() < count) {
             filament::MaterialInstance* mi = m_effect_material->createInstance();
@@ -3243,9 +3026,6 @@ private:
 
     std::unordered_set<CompiledGeometry*> m_live_geometries;
     std::unordered_set<filament::Texture*> m_live_textures;
-    std::unordered_set<filament::Texture*> m_saved_textures;
-    std::vector<filament::Texture*> m_pending_bake_textures;
-    std::unordered_set<filament::Texture*> m_orphaned_saved_textures;
     std::unordered_set<CompiledFilter*> m_live_filters;
     std::unordered_set<CompiledShader*> m_live_shaders;
 
@@ -3263,22 +3043,27 @@ private:
 
 FilamentRmlRenderInterface* g_active_renderer = nullptr;
 
+// -----------------------------------------------------------------------------
+// Module 1: Renderer Host (InitPriority = -10, RenderLayer = 1000)
+// -----------------------------------------------------------------------------
+
 class RmlRendererModule final : public api::Module {
 public:
     const char* name() const override { return "rml_renderer"; }
 
     void onInit() override {
-        g_rdiag = DeepRenderDiag{};
-        api::provide("render_diag", &g_render_diag_service);
-
         filament::Engine* engine = api::engine();
         if (engine == nullptr) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: Filament engine unavailable.");
             return;
         }
 
         auto renderer = std::make_unique<FilamentRmlRenderInterface>(
             engine, api::width(), api::height());
         if (!renderer->Init()) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlFilament: renderer initialization failed.");
             return;
         }
 
@@ -3306,7 +3091,6 @@ public:
     }
 
     void onShutdown() override {
-        api::removeService("render_diag");
         g_active_renderer = nullptr;
         if (m_renderer != nullptr) {
             if (Rml::GetRenderInterface() == m_renderer.get()) {
@@ -3320,6 +3104,10 @@ public:
 private:
     std::unique_ptr<FilamentRmlRenderInterface> m_renderer;
 };
+
+// -----------------------------------------------------------------------------
+// Module 2: Pre-beginFrame UI Frame Prep (InitPriority = 9000, RenderLayer = 999)
+// -----------------------------------------------------------------------------
 
 class RmlFramePrepModule final : public api::Module {
 public:
