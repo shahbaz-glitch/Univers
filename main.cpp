@@ -39,8 +39,10 @@ namespace {
 // Runtime State (Reset Cleanly on Every Android Activity Entry)
 // -----------------------------------------------------------------------------
 
-constexpr int kFallbackWidth  = 1280;
-constexpr int kFallbackHeight = 720;
+constexpr int kFallbackWidth      = 1280;
+constexpr int kFallbackHeight     = 720;
+constexpr Sint32 kSkipRetryWaitMs = 2;
+constexpr Sint32 kNoSurfaceWaitMs = 8;
 
 std::atomic_bool g_running{true};
 std::atomic_bool g_paused{false};
@@ -290,6 +292,9 @@ void UpdateDisplayRefreshRate(bool force = false) {
 
     if (force || hz != g_refresh_rate) {
         g_refresh_rate = hz;
+        if (force) {
+            g_fps = hz;
+        }
         filament::Renderer::DisplayInfo displayInfo{};
         displayInfo.refreshRate = g_refresh_rate;
         g_renderer->setDisplayInfo(displayInfo);
@@ -779,6 +784,29 @@ void HandleLifecycleEvent(const SDL_Event& event) {
     }
 }
 
+void HandleForegroundEvent(const SDL_Event& event) {
+    HandleLifecycleEvent(event);
+
+    if (event.type == SDL_EVENT_QUIT) {
+        g_running.store(false, std::memory_order_release);
+        return;
+    }
+    if (!g_running.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const bool consumed = DispatchEvent(event);
+
+    if (!consumed &&
+        event.type == SDL_EVENT_KEY_DOWN &&
+        event.key.key == SDLK_AC_BACK &&
+        !event.key.repeat) {
+        if (!SDL_MinimizeWindow(g_window)) {
+            g_running.store(false, std::memory_order_release);
+        }
+    }
+}
+
 void ProcessPendingLowMemory() {
     if (g_low_memory.exchange(false, std::memory_order_acq_rel)) {
         SDL_Log("Core: Android low-memory event; notifying modules.");
@@ -1008,7 +1036,10 @@ int main(int argc, char** argv) {
 
         const Uint64 perfFreq = SDL_GetPerformanceFrequency();
         const double invFreq = perfFreq > 0 ? (1.0 / static_cast<double>(perfFreq)) : 0.001;
-        Uint64 lastCounter = SDL_GetPerformanceCounter();
+
+        Uint64 lastUpdateCounter = SDL_GetPerformanceCounter();
+        Uint64 lastPresentCounter = lastUpdateCounter;
+        bool pendingRender = false;
 
         while (g_running.load(std::memory_order_acquire)) {
             if (g_paused.load(std::memory_order_acquire)) {
@@ -1029,7 +1060,8 @@ int main(int argc, char** argv) {
                     (void)DispatchEvent(ev);
 
                     if (!g_paused.load(std::memory_order_acquire)) {
-                        lastCounter = SDL_GetPerformanceCounter();
+                        lastUpdateCounter = SDL_GetPerformanceCounter();
+                        lastPresentCounter = lastUpdateCounter;
                     }
                 } else {
                     SDL_Delay(16);
@@ -1037,27 +1069,12 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            // 1. Drain all pending input & lifecycle events
             SDL_Event ev{};
             while (SDL_PollEvent(&ev)) {
-                HandleLifecycleEvent(ev);
-
-                if (ev.type == SDL_EVENT_QUIT) {
-                    g_running.store(false, std::memory_order_release);
-                    break;
-                }
+                HandleForegroundEvent(ev);
                 if (!g_running.load(std::memory_order_acquire)) {
                     break;
-                }
-
-                const bool consumed = DispatchEvent(ev);
-
-                if (!consumed &&
-                    ev.type == SDL_EVENT_KEY_DOWN &&
-                    ev.key.key == SDLK_AC_BACK &&
-                    !ev.key.repeat) {
-                    if (!SDL_MinimizeWindow(g_window)) {
-                        g_running.store(false, std::memory_order_release);
-                    }
                 }
             }
 
@@ -1077,18 +1094,7 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            const Uint64 nowCounter = SDL_GetPerformanceCounter();
-            const double rawDt = nowCounter >= lastCounter
-                ? static_cast<double>(nowCounter - lastCounter) * invFreq
-                : 0.0;
-            lastCounter = nowCounter;
-
-            const float dt = static_cast<float>(std::clamp(rawDt, 0.0, 0.05));
-            if (rawDt > 0.0001 && rawDt < 0.5) {
-                const float instFps = std::min(static_cast<float>(1.0 / rawDt), 240.0f);
-                g_fps = g_fps * 0.9f + instFps * 0.1f;
-            }
-
+            // 2. Check window / DPI / display changes
             int newW = 0, newH = 0;
             bool metricsChanged = false;
             if (SDL_GetWindowSizeInPixels(g_window, &newW, &newH) &&
@@ -1106,17 +1112,50 @@ int main(int argc, char** argv) {
             if (metricsChanged) {
                 UpdateDisplayRefreshRate();
                 NotifyResize(g_width, g_height, g_dpi);
+                pendingRender = false;
             }
 
-            UpdateModules(dt);
+            // 3. Run module updates & UI prep strictly once per presented frame
+            if (!pendingRender) {
+                const Uint64 nowCounter = SDL_GetPerformanceCounter();
+                const double rawDt = nowCounter >= lastUpdateCounter
+                    ? static_cast<double>(nowCounter - lastUpdateCounter) * invFreq
+                    : 0.0;
+                lastUpdateCounter = nowCounter;
 
+                const float dt = static_cast<float>(std::clamp(rawDt, 0.0, 0.05));
+                UpdateModules(dt);
+                pendingRender = true;
+            }
+
+            // 4. Submit synchronized frame to Filament (hardware VSync paced)
             if (!EnsureSwapChain()) {
-                SDL_Delay(8);
+                SDL_Event waitEv{};
+                if (SDL_WaitEventTimeout(&waitEv, kNoSurfaceWaitMs)) {
+                    HandleForegroundEvent(waitEv);
+                }
             } else if (g_renderer->beginFrame(g_swap_chain)) {
                 RenderModules();
                 g_renderer->endFrame();
+                pendingRender = false;
+
+                const Uint64 presentCounter = SDL_GetPerformanceCounter();
+                const double presentDt = presentCounter > lastPresentCounter
+                    ? static_cast<double>(presentCounter - lastPresentCounter) * invFreq
+                    : 0.0;
+                lastPresentCounter = presentCounter;
+
+                if (presentDt > 0.001 && presentDt < 0.5) {
+                    const float instFps = std::clamp(
+                        static_cast<float>(1.0 / presentDt), 1.0f, 240.0f);
+                    g_fps = g_fps * 0.9f + instFps * 0.1f;
+                }
             } else {
-                SDL_Delay(1);
+                // Display/GPU not ready yet: yield CPU with instant wake on touch/events
+                SDL_Event waitEv{};
+                if (SDL_WaitEventTimeout(&waitEv, kSkipRetryWaitMs)) {
+                    HandleForegroundEvent(waitEv);
+                }
             }
         }
     }
