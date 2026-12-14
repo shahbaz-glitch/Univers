@@ -39,10 +39,11 @@ namespace {
 // Runtime State (Reset Cleanly on Every Android Activity Entry)
 // -----------------------------------------------------------------------------
 
-constexpr int kFallbackWidth      = 1280;
-constexpr int kFallbackHeight     = 720;
-constexpr Sint32 kSkipRetryWaitMs = 2;
-constexpr Sint32 kNoSurfaceWaitMs = 8;
+constexpr int kFallbackWidth       = 1280;
+constexpr int kFallbackHeight      = 720;
+constexpr Sint32 kSkipRetryWaitMs  = 2;
+constexpr Sint32 kNoSurfaceWaitMs  = 8;
+constexpr size_t kMaxPendingTasks  = 2048;
 
 std::atomic_bool g_running{true};
 std::atomic_bool g_paused{false};
@@ -51,6 +52,7 @@ std::atomic_bool g_accept_tasks{false};
 std::atomic_bool g_swapchain_active{false};
 std::atomic_bool g_surface_busy{false};
 std::atomic_bool g_surface_dirty{true};
+std::atomic_bool g_teardown_complete{false};
 
 std::thread::id g_main_thread_id{};
 std::mutex g_pause_mutex;
@@ -70,10 +72,30 @@ float g_dpi = 1.0f;
 float g_fps = 60.0f;
 float g_refresh_rate = 60.0f;
 bool g_pause_notified = false;
+bool g_resume_reset = false;
 int g_dispatch_depth = 0;
 
 std::vector<api::ModuleEntry*> g_init_order;
 std::vector<api::ModuleEntry*> g_render_order;
+
+inline void AssertMainThread(const char* fn_name) {
+#if !defined(NDEBUG)
+    if (g_main_thread_id != std::thread::id{} &&
+        std::this_thread::get_id() != g_main_thread_id) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "Core: '%s' must be called on the main thread.", fn_name);
+        SDL_assert(false && "Filament/RmlUi API called off main thread");
+    }
+#else
+    (void)fn_name;
+#endif
+}
+
+inline void PushWakeEvent() {
+    SDL_Event wake{};
+    wake.type = SDL_EVENT_USER;
+    SDL_PushEvent(&wake);
+}
 
 // -----------------------------------------------------------------------------
 // Service Locator Storage
@@ -90,7 +112,7 @@ std::unordered_map<std::string, void*>& Services() {
 }
 
 // -----------------------------------------------------------------------------
-// Thread-Safe Main-Thread Task Queue (Double-Buffered, Zero Deadlock)
+// Thread-Safe Main-Thread Task Queue (Bounded, Double-Buffered, Zero Deadlock)
 // -----------------------------------------------------------------------------
 
 std::mutex& TaskMutex() {
@@ -182,6 +204,7 @@ std::vector<std::unique_ptr<FnListener>>& Listeners() {
     return list;
 }
 
+// Monotonic across Android Activity re-entries to prevent stale handle collisions
 api::Handle g_next_handle = 1;
 
 void PruneDeadListeners() {
@@ -417,15 +440,13 @@ bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
 
                 if (needWait) {
                     lock.unlock();
-                    SDL_Event wake{};
-                    wake.type = SDL_EVENT_USER;
-                    SDL_PushEvent(&wake);
+                    PushWakeEvent();
                     lock.lock();
 
                     g_pause_cv.wait_for(lock, std::chrono::milliseconds(500), [] {
                         return (!g_swapchain_active.load(std::memory_order_acquire) &&
                                 !g_surface_busy.load(std::memory_order_acquire)) ||
-                               !g_running.load(std::memory_order_acquire);
+                               g_teardown_complete.load(std::memory_order_acquire);
                     });
                 }
             }
@@ -449,15 +470,19 @@ bool SDLCALL AndroidLifecycleWatch(void*, SDL_Event* event) {
 
         case SDL_EVENT_LOW_MEMORY:
             g_low_memory.store(true, std::memory_order_release);
+            // Wake main thread immediately even if sleeping in background pause
+            PushWakeEvent();
             break;
 
         case SDL_EVENT_TERMINATING:
             g_running.store(false, std::memory_order_release);
             g_pause_cv.notify_all();
-            {
-                SDL_Event wake{};
-                wake.type = SDL_EVENT_USER;
-                SDL_PushEvent(&wake);
+            PushWakeEvent();
+            if (std::this_thread::get_id() != g_main_thread_id) {
+                std::unique_lock lock(g_pause_mutex);
+                g_pause_cv.wait_for(lock, std::chrono::milliseconds(1000), [] {
+                    return g_teardown_complete.load(std::memory_order_acquire);
+                });
             }
             break;
 
@@ -732,6 +757,7 @@ void HandleLifecycleEvent(const SDL_Event& event) {
         case SDL_EVENT_WILL_ENTER_FOREGROUND:
             g_paused.store(true, std::memory_order_release);
             g_surface_dirty.store(true, std::memory_order_release);
+            g_resume_reset = true;
             DestroySwapChain();
             if (!g_pause_notified) {
                 g_pause_notified = true;
@@ -742,6 +768,7 @@ void HandleLifecycleEvent(const SDL_Event& event) {
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             g_surface_dirty.store(true, std::memory_order_release);
             g_paused.store(false, std::memory_order_release);
+            g_resume_reset = true;
             UpdateDisplayRefreshRate();
             if (g_pause_notified) {
                 g_pause_notified = false;
@@ -764,6 +791,7 @@ void HandleLifecycleEvent(const SDL_Event& event) {
         case SDL_EVENT_RENDER_DEVICE_LOST:
             SDL_Log("Core: graphics surface reset; rebuilding SwapChain.");
             g_surface_dirty.store(true, std::memory_order_release);
+            g_resume_reset = true;
             DestroySwapChain();
             break;
 
@@ -822,12 +850,13 @@ void ProcessPendingLowMemory() {
 
 namespace api {
 
-SDL_Window* window()          { return g_window; }
-filament::Engine* engine()    { return g_engine; }
-filament::Renderer* renderer(){ return g_renderer; }
-Rml::Context* rml()           { return g_rml; }
+SDL_Window* window()           { return g_window; }
+filament::Engine* engine()     { AssertMainThread("api::engine"); return g_engine; }
+filament::Renderer* renderer() { AssertMainThread("api::renderer"); return g_renderer; }
+Rml::Context* rml()            { AssertMainThread("api::rml"); return g_rml; }
 
 void setRml(Rml::Context* ctx) {
+    AssertMainThread("api::setRml");
     if (ctx != g_rml) {
         ClearAllListeners();
         g_rml = ctx;
@@ -844,13 +873,12 @@ bool running()      { return g_running.load(std::memory_order_acquire); }
 void quit() {
     if (g_running.exchange(false, std::memory_order_acq_rel)) {
         g_pause_cv.notify_all();
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        SDL_PushEvent(&wake);
+        PushWakeEvent();
     }
 }
 
 Rml::Element* el(const char* id) {
+    AssertMainThread("api::el");
     if (g_rml == nullptr || id == nullptr || id[0] == '\0') {
         return nullptr;
     }
@@ -866,6 +894,7 @@ Rml::Element* el(const char* id) {
 }
 
 Handle on(Rml::Element* element, const char* event, EventFn fn) {
+    AssertMainThread("api::on");
     if (g_rml == nullptr || element == nullptr || event == nullptr || event[0] == '\0' || !fn) {
         return 0;
     }
@@ -886,6 +915,7 @@ Handle on(const char* id, const char* event, EventFn fn) {
 }
 
 void off(Handle handle) {
+    AssertMainThread("api::off");
     if (handle == 0) {
         return;
     }
@@ -937,6 +967,11 @@ bool post(TaskFn fn) {
     if (!g_accept_tasks.load(std::memory_order_acquire)) {
         return false;
     }
+    if (PendingTasks().size() >= kMaxPendingTasks) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Core: task queue full (%zu); dropping task.", kMaxPendingTasks);
+        return false;
+    }
     PendingTasks().push_back(std::move(fn));
     return true;
 }
@@ -961,6 +996,7 @@ int main(int argc, char** argv) {
     g_swapchain_active.store(false, std::memory_order_relaxed);
     g_surface_busy.store(false, std::memory_order_relaxed);
     g_surface_dirty.store(true, std::memory_order_relaxed);
+    g_teardown_complete.store(false, std::memory_order_release);
 
     g_window = nullptr;
     g_held_native_window = nullptr;
@@ -975,8 +1011,8 @@ int main(int argc, char** argv) {
     g_fps = 60.0f;
     g_refresh_rate = 60.0f;
     g_pause_notified = false;
+    g_resume_reset = false;
     g_dispatch_depth = 0;
-    g_next_handle = 1;
 
     SDL_SetLogPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO);
 
@@ -1033,6 +1069,7 @@ int main(int argc, char** argv) {
         g_accept_tasks.store(true, std::memory_order_release);
         BuildModuleOrders();
         InitModules();
+        NotifyResize(g_width, g_height, g_dpi);
 
         const Uint64 perfFreq = SDL_GetPerformanceFrequency();
         const double invFreq = perfFreq > 0 ? (1.0 / static_cast<double>(perfFreq)) : 0.001;
@@ -1044,6 +1081,8 @@ int main(int argc, char** argv) {
         while (g_running.load(std::memory_order_acquire)) {
             if (g_paused.load(std::memory_order_acquire)) {
                 DestroySwapChain();
+                pendingRender = false;
+                g_resume_reset = true;
                 if (!g_pause_notified) {
                     g_pause_notified = true;
                     NotifyPause(true);
@@ -1058,11 +1097,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     (void)DispatchEvent(ev);
-
-                    if (!g_paused.load(std::memory_order_acquire)) {
-                        lastUpdateCounter = SDL_GetPerformanceCounter();
-                        lastPresentCounter = lastUpdateCounter;
-                    }
+                    ProcessPendingLowMemory();
                 } else {
                     SDL_Delay(16);
                 }
@@ -1091,7 +1126,17 @@ int main(int argc, char** argv) {
             }
             if (g_paused.load(std::memory_order_acquire)) {
                 DestroySwapChain();
+                pendingRender = false;
+                g_resume_reset = true;
                 continue;
+            }
+
+            // Guarantee fresh update and clean dt after any pause/surface reset
+            if (g_resume_reset) {
+                g_resume_reset = false;
+                pendingRender = false;
+                lastUpdateCounter = SDL_GetPerformanceCounter();
+                lastPresentCounter = lastUpdateCounter;
             }
 
             // 2. Check window / DPI / display changes
@@ -1175,6 +1220,13 @@ int main(int argc, char** argv) {
     }
 
     ShutdownFilament();
+
+    // Signal teardown completion BEFORE removing event watch (avoids UI-thread deadlock)
+    {
+        std::lock_guard lock(g_pause_mutex);
+        g_teardown_complete.store(true, std::memory_order_release);
+    }
+    g_pause_cv.notify_all();
 
     SDL_RemoveEventWatch(AndroidLifecycleWatch, nullptr);
     if (g_window != nullptr) {
