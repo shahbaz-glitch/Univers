@@ -28,6 +28,7 @@
 
 #include "api.h"
 
+#define STBI_MAX_DIMENSIONS 8192
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -55,6 +56,8 @@ static_assert(offsetof(Rml::Vertex, tex_coord) == 12, "Unexpected Rml::Vertex::t
 static_assert(sizeof(int) == sizeof(uint32_t), "Expected 32-bit RmlUi index type");
 
 constexpr uint32_t kMaxTextureDim          = 8192;
+constexpr size_t kMaxAssetFileBytes        = 32u * 1024u * 1024u;
+constexpr uint64_t kMaxDecodedImageBytes   = 64u * 1024u * 1024u;
 constexpr uint32_t kGradientLutWidth       = 256;
 constexpr size_t kMaxBlendOrder            = 32767;
 constexpr size_t kFrameRingSize            = 3;
@@ -62,6 +65,16 @@ constexpr uint64_t kResourceRetireFrames   = 5;
 constexpr size_t kMaxFullResLayerTargets   = 24;
 constexpr size_t kMaxHalfResLayerTargets   = 12;
 constexpr uint32_t kIdleLayerReclaimFrames = 180;
+constexpr float kMaxBlurSigma              = 128.0f;
+constexpr float kMaxShadowOffset           = 4096.0f;
+
+inline float SanitizeFloat(float v, float fallback) {
+    return std::isfinite(v) ? v : fallback;
+}
+
+inline float SanitizeClamp(float v, float lo, float hi, float fallback) {
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
 
 void FreeAllocatedBuffer(void* buffer, size_t, void*) {
     delete[] static_cast<uint8_t*>(buffer);
@@ -79,7 +92,12 @@ std::vector<uint8_t> ReadSdlAssetBytes(const char* path, bool log_missing = true
     }
 
     const Sint64 size = SDL_GetIOSize(io);
-    if (size <= 0) {
+    if (size <= 0 || static_cast<uint64_t>(size) > kMaxAssetFileBytes) {
+        if (size > 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: asset '%s' exceeds size cap (%lld bytes).",
+                        path, static_cast<long long>(size));
+        }
         SDL_CloseIO(io);
         return {};
     }
@@ -108,15 +126,24 @@ std::vector<uint8_t> ReadRmlFileBytes(const Rml::String& source) {
         return {};
     }
 
-    fi->Seek(handle, 0, SEEK_END);
+    if (!fi->Seek(handle, 0, SEEK_END)) {
+        fi->Close(handle);
+        return {};
+    }
     const size_t length = fi->Tell(handle);
-    fi->Seek(handle, 0, SEEK_SET);
+    if (length == 0 || length > kMaxAssetFileBytes || !fi->Seek(handle, 0, SEEK_SET)) {
+        if (length > kMaxAssetFileBytes) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: file '%s' exceeds size cap (%zu bytes).",
+                        source.c_str(), length);
+        }
+        fi->Close(handle);
+        return {};
+    }
 
     std::vector<uint8_t> bytes(length);
-    if (length > 0) {
-        const size_t read_bytes = fi->Read(bytes.data(), length, handle);
-        bytes.resize(read_bytes);
-    }
+    const size_t read_bytes = fi->Read(bytes.data(), length, handle);
+    bytes.resize(read_bytes);
     fi->Close(handle);
     return bytes;
 }
@@ -126,6 +153,11 @@ filament::math::mat4f ToFilamentMat4(const Rml::Matrix4f* transform) {
         return filament::math::mat4f();
     }
     const float* m = transform->data();
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i])) {
+            return filament::math::mat4f();
+        }
+    }
     return filament::math::mat4f(
         filament::math::float4(m[0],  m[1],  m[2],  m[3]),
         filament::math::float4(m[4],  m[5],  m[6],  m[7]),
@@ -176,15 +208,19 @@ void BakeGradientLut(
         return;
     }
 
+    const float safe_len = (std::isfinite(grad_length) && grad_length > 1e-5f) ? grad_length : 0.0f;
+
     // RmlUi 6.3 normalizes percent stops to [0..1]; pixel stops divide by gradient length.
-    auto stop_pos = [grad_length](const Rml::ColorStop& s) -> float {
-        if (s.position.unit == Rml::Unit::PX && grad_length > 1e-5f) {
-            return s.position.number / grad_length;
+    auto stop_pos = [safe_len](const Rml::ColorStop& s) -> float {
+        const float n = SanitizeFloat(s.position.number, 0.0f);
+        if (s.position.unit == Rml::Unit::PX && safe_len > 1e-5f) {
+            return n / safe_len;
         }
-        return s.position.number;
+        return n;
     };
 
     auto to_byte = [](float v) -> Rml::byte {
+        if (!std::isfinite(v)) return 0;
         return static_cast<Rml::byte>(std::clamp<long>(std::lround(v), 0L, 255L));
     };
 
@@ -195,7 +231,7 @@ void BakeGradientLut(
     float sample_min = 0.0f;
     float sample_max = 1.0f;
     if (repeating) {
-        if (span <= 1e-5f) {
+        if (!std::isfinite(span) || span <= 1e-5f) {
             fill_solid(stops.back().color);
             return;
         }
@@ -780,7 +816,8 @@ public:
     Rml::CompiledGeometryHandle CompileGeometry(
         Rml::Span<const Rml::Vertex> vertices,
         Rml::Span<const int> indices) override {
-        if (m_engine == nullptr || vertices.empty() || indices.empty()) {
+        if (m_engine == nullptr || vertices.empty() || indices.empty() ||
+            (indices.size() % 3u) != 0) {
             return 0;
         }
 
@@ -790,6 +827,16 @@ public:
             vertices.size() > (std::numeric_limits<size_t>::max() / sizeof(Rml::Vertex)) ||
             indices.size() > (std::numeric_limits<size_t>::max() / sizeof(uint32_t))) {
             return 0;
+        }
+
+        const size_t vertex_total = vertices.size();
+        for (int idx : indices) {
+            if (idx < 0 || static_cast<size_t>(idx) >= vertex_total) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "RmlFilament: invalid geometry index %d (vertex count %zu).",
+                            idx, vertex_total);
+                return 0;
+            }
         }
 
         const size_t vb_bytes = vertices.size() * sizeof(Rml::Vertex);
@@ -858,7 +905,8 @@ public:
         Rml::CompiledGeometryHandle geometry,
         Rml::Vector2f translation,
         Rml::TextureHandle texture) override {
-        if (geometry == 0) {
+        if (geometry == 0 ||
+            !std::isfinite(translation.x) || !std::isfinite(translation.y)) {
             return;
         }
 
@@ -916,6 +964,21 @@ public:
             return 0;
         }
 
+        // Pre-decode header validation prevents OOM on oversized/malformed images.
+        int info_w = 0, info_h = 0, info_comp = 0;
+        if (!stbi_info_from_memory(
+                encoded.data(), static_cast<int>(encoded.size()),
+                &info_w, &info_h, &info_comp) ||
+            info_w <= 0 || info_h <= 0 ||
+            static_cast<uint32_t>(info_w) > kMaxTextureDim ||
+            static_cast<uint32_t>(info_h) > kMaxTextureDim ||
+            (static_cast<uint64_t>(info_w) * static_cast<uint64_t>(info_h) * 4u) > kMaxDecodedImageBytes) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlFilament: rejected image '%s' (%dx%d).",
+                        source.c_str(), info_w, info_h);
+            return 0;
+        }
+
         int w = 0, h = 0, channels = 0;
         stbi_uc* pixels = stbi_load_from_memory(
             encoded.data(), static_cast<int>(encoded.size()),
@@ -923,7 +986,8 @@ public:
 
         if (pixels == nullptr || w <= 0 || h <= 0 ||
             static_cast<uint32_t>(w) > kMaxTextureDim ||
-            static_cast<uint32_t>(h) > kMaxTextureDim) {
+            static_cast<uint32_t>(h) > kMaxTextureDim ||
+            (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4u) > kMaxDecodedImageBytes) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "RmlFilament: failed to decode '%s' (%dx%d).",
                         source.c_str(), w, h);
@@ -967,10 +1031,11 @@ public:
             return 0;
         }
 
-        const size_t expected_bytes =
-            static_cast<size_t>(source_dimensions.x) *
-            static_cast<size_t>(source_dimensions.y) * 4u;
-        if (source.size() < expected_bytes) {
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(source_dimensions.x) *
+            static_cast<uint64_t>(source_dimensions.y) * 4u;
+        if (expected_bytes > kMaxDecodedImageBytes ||
+            static_cast<uint64_t>(source.size()) < expected_bytes) {
             return 0;
         }
 
@@ -1030,7 +1095,8 @@ public:
         Rml::ClipMaskOperation operation,
         Rml::CompiledGeometryHandle geometry,
         Rml::Vector2f translation) override {
-        if (!m_layers_supported || m_engine == nullptr || geometry == 0) {
+        if (!m_layers_supported || m_engine == nullptr || geometry == 0 ||
+            !std::isfinite(translation.x) || !std::isfinite(translation.y)) {
             return;
         }
 
@@ -1140,23 +1206,31 @@ public:
         bool repeating = Rml::Get(parameters, "repeating", false);
         filament::math::float4 geom{0.0f, 0.0f, 1.0f, 0.0f};
         float angle = 0.0f;
-        const float grad_length = Rml::Get(parameters, "length", 0.0f);
+        const float grad_length = SanitizeFloat(Rml::Get(parameters, "length", 0.0f), 0.0f);
 
         if (name == "linear-gradient" || name == "repeating-linear-gradient") {
             mode = 0.0f;
             if (name == "repeating-linear-gradient") repeating = true;
             const Rml::Vector2f p0 = Rml::Get(parameters, "p0", Rml::Vector2f(0.0f, 0.0f));
             const Rml::Vector2f p1 = Rml::Get(parameters, "p1", Rml::Vector2f(0.0f, 1.0f));
+            if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+                !std::isfinite(p1.x) || !std::isfinite(p1.y)) {
+                return 0;
+            }
             const float vx = p1.x - p0.x;
             const float vy = p1.y - p0.y;
             const float len_sq = vx * vx + vy * vy;
-            const float inv_len_sq = len_sq > 1e-6f ? (1.0f / len_sq) : 0.0f;
+            const float inv_len_sq = (std::isfinite(len_sq) && len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
             geom = {p0.x, p0.y, vx * inv_len_sq, vy * inv_len_sq};
         } else if (name == "radial-gradient" || name == "repeating-radial-gradient") {
             mode = 1.0f;
             if (name == "repeating-radial-gradient") repeating = true;
             const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
             const Rml::Vector2f radius = Rml::Get(parameters, "radius", Rml::Vector2f(1.0f, 1.0f));
+            if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+                !std::isfinite(radius.x) || !std::isfinite(radius.y)) {
+                return 0;
+            }
             geom = {
                 center.x,
                 center.y,
@@ -1167,7 +1241,10 @@ public:
             mode = 2.0f;
             if (name == "repeating-conic-gradient") repeating = true;
             const Rml::Vector2f center = Rml::Get(parameters, "center", Rml::Vector2f(0.0f, 0.0f));
-            angle = Rml::Get(parameters, "angle", 0.0f);
+            if (!std::isfinite(center.x) || !std::isfinite(center.y)) {
+                return 0;
+            }
+            angle = SanitizeFloat(Rml::Get(parameters, "angle", 0.0f), 0.0f);
             geom = {center.x, center.y, 0.0f, 0.0f};
         } else {
             return 0;
@@ -1215,7 +1292,8 @@ public:
         Rml::CompiledGeometryHandle geometry_handle,
         Rml::Vector2f translation,
         Rml::TextureHandle /*texture*/) override {
-        if (shader_handle == 0 || geometry_handle == 0 || m_gradient_material == nullptr) {
+        if (shader_handle == 0 || geometry_handle == 0 || m_gradient_material == nullptr ||
+            !std::isfinite(translation.x) || !std::isfinite(translation.y)) {
             return;
         }
 
@@ -1425,11 +1503,17 @@ public:
 
         if (name == "blur") {
             filter->kind = FilterKind::Blur;
-            filter->sigma = std::max(0.0f, Rml::Get(parameters, "sigma", 0.0f));
+            filter->sigma = SanitizeClamp(
+                Rml::Get(parameters, "sigma", 0.0f), 0.0f, kMaxBlurSigma, 0.0f);
         } else if (name == "drop-shadow") {
             filter->kind = FilterKind::DropShadow;
-            filter->sigma = std::max(0.0f, Rml::Get(parameters, "sigma", 0.0f));
-            filter->offset = Rml::Get(parameters, "offset", Rml::Vector2f(0.0f, 0.0f));
+            filter->sigma = SanitizeClamp(
+                Rml::Get(parameters, "sigma", 0.0f), 0.0f, kMaxBlurSigma, 0.0f);
+            const Rml::Vector2f raw_off = Rml::Get(parameters, "offset", Rml::Vector2f(0.0f, 0.0f));
+            filter->offset = {
+                SanitizeClamp(raw_off.x, -kMaxShadowOffset, kMaxShadowOffset, 0.0f),
+                SanitizeClamp(raw_off.y, -kMaxShadowOffset, kMaxShadowOffset, 0.0f)
+            };
             const Rml::Colourb col = Rml::Get(parameters, "color", Rml::Colourb(0, 0, 0, 255));
             filter->color_tint = filament::math::float4{
                 static_cast<float>(col.red) / 255.0f,
@@ -1439,11 +1523,11 @@ public:
             };
         } else if (name == "opacity") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f, 1.0f);
             filter->color_tint = filament::math::float4{1.0f, 1.0f, 1.0f, v};
         } else if (name == "brightness") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 100.0f, 1.0f);
             filter->color_matrix = MakeRowMajorMat4(
                 {v, 0.0f, 0.0f, 0.0f},
                 {0.0f, v, 0.0f, 0.0f},
@@ -1451,7 +1535,7 @@ public:
                 {0.0f, 0.0f, 0.0f, 1.0f});
         } else if (name == "contrast") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 100.0f, 1.0f);
             const float off = 0.5f * (1.0f - v);
             filter->color_matrix = MakeRowMajorMat4(
                 {v, 0.0f, 0.0f, 0.0f},
@@ -1461,7 +1545,7 @@ public:
             filter->color_offset = {off, off, off, 0.0f};
         } else if (name == "invert") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f, 0.0f);
             const float s = 1.0f - 2.0f * v;
             filter->color_matrix = MakeRowMajorMat4(
                 {s, 0.0f, 0.0f, 0.0f},
@@ -1471,7 +1555,7 @@ public:
             filter->color_offset = {v, v, v, 0.0f};
         } else if (name == "grayscale") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f, 0.0f);
             const float iv = 1.0f - v;
             filter->color_matrix = MakeRowMajorMat4(
                 {0.2126f * v + iv, 0.7152f * v,      0.0722f * v,      0.0f},
@@ -1480,7 +1564,7 @@ public:
                 {0.0f,             0.0f,             0.0f,             1.0f});
         } else if (name == "sepia") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::clamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f);
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 1.0f, 0.0f);
             const float iv = 1.0f - v;
             filter->color_matrix = MakeRowMajorMat4(
                 {0.393f * v + iv, 0.769f * v,      0.189f * v,      0.0f},
@@ -1489,7 +1573,7 @@ public:
                 {0.0f,            0.0f,            0.0f,            1.0f});
         } else if (name == "saturate") {
             filter->kind = FilterKind::ColorFilter;
-            const float v = std::max(0.0f, Rml::Get(parameters, "value", 1.0f));
+            const float v = SanitizeClamp(Rml::Get(parameters, "value", 1.0f), 0.0f, 100.0f, 1.0f);
             const float iv = 1.0f - v;
             filter->color_matrix = MakeRowMajorMat4(
                 {0.2126f * iv + v, 0.7152f * iv,     0.0722f * iv,     0.0f},
@@ -1498,7 +1582,7 @@ public:
                 {0.0f,             0.0f,             0.0f,             1.0f});
         } else if (name == "hue-rotate") {
             filter->kind = FilterKind::ColorFilter;
-            const float angle = Rml::Get(parameters, "value", 0.0f);
+            const float angle = SanitizeFloat(Rml::Get(parameters, "value", 0.0f), 0.0f);
             const float c = std::cos(angle);
             const float s = std::sin(angle);
             filter->color_matrix = MakeRowMajorMat4(
@@ -1858,12 +1942,6 @@ private:
             return;
         }
 
-        for (DrawCommand& cmd : draws) {
-            if (cmd.kind == DrawKind::EffectQuad) {
-                cmd.params0.y = 0.0f;
-            }
-        }
-
         const int content_idx = AcquireLayerTarget(
             static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height));
         if (content_idx < 0) {
@@ -2160,11 +2238,8 @@ private:
             return nullptr;
         }
 
-        node.scene->setSkybox(m_clear_skybox);
         node.view->setScene(node.scene);
         node.view->setCamera(node.camera);
-        node.view->setBlendMode(filament::View::BlendMode::OPAQUE);
-        node.view->setPostProcessingEnabled(false);
         node.view->setShadowingEnabled(false);
         node.view->setFrustumCullingEnabled(false);
         node.view->setScreenSpaceRefractionEnabled(false);
@@ -2174,6 +2249,63 @@ private:
         nodes.push_back(node);
         ++m_active_pass_count[m_frame_slot];
         return &nodes.back();
+    }
+
+    void RollbackOffscreenPasses(size_t saved_count) {
+        auto& nodes = m_pass_nodes[m_frame_slot];
+        const size_t current_count = m_active_pass_count[m_frame_slot];
+        for (size_t i = saved_count; i < current_count && i < nodes.size(); ++i) {
+            OffscreenPassNode& node = nodes[i];
+            if (node.in_scene && node.scene != nullptr && node.renderable_built) {
+                node.scene->remove(node.renderable);
+            }
+            node.in_scene = false;
+            if (node.renderable_built && m_engine != nullptr) {
+                m_engine->getRenderableManager().destroy(node.renderable);
+                node.renderable_built = false;
+            }
+            if (node.view != nullptr) {
+                node.view->setRenderTarget(nullptr);
+            }
+        }
+        m_active_pass_count[m_frame_slot] = saved_count;
+    }
+
+    void ConfigurePassNode(
+        OffscreenPassNode& node,
+        filament::RenderTarget* target_rt,
+        int view_w,
+        int view_h,
+        bool msaa_translucent) {
+        node.view->setRenderTarget(target_rt);
+        node.view->setViewport({
+            0, 0, static_cast<uint32_t>(view_w), static_cast<uint32_t>(view_h)
+        });
+        node.camera->setProjection(
+            filament::Camera::Projection::ORTHO,
+            0.0, static_cast<double>(view_w),
+            static_cast<double>(view_h), 0.0,
+            -10000.0, 10000.0);
+
+        filament::View::MultiSampleAntiAliasingOptions msaa{};
+        if (msaa_translucent) {
+            node.scene->setSkybox(nullptr);
+            node.view->setBlendMode(filament::View::BlendMode::TRANSLUCENT);
+            node.view->setColorGrading(m_color_grading);
+            node.view->setPostProcessingEnabled(true);
+            msaa.enabled = true;
+            msaa.sampleCount = 4;
+            msaa.customResolve = false;
+        } else {
+            node.scene->setSkybox(m_clear_skybox);
+            node.view->setBlendMode(filament::View::BlendMode::OPAQUE);
+            node.view->setColorGrading(nullptr);
+            node.view->setPostProcessingEnabled(false);
+            msaa.enabled = false;
+            msaa.sampleCount = 1;
+            msaa.customResolve = false;
+        }
+        node.view->setMultiSampleAntiAliasingOptions(msaa);
     }
 
     bool FlushLayer(LayerRecord& rec) {
@@ -2240,18 +2372,9 @@ private:
             return -1;
         }
 
-        std::vector<DrawCommand> draws;
-        draws.reserve(m_main_draws.size());
-        for (DrawCommand cmd : m_main_draws) {
-            if (cmd.kind == DrawKind::EffectQuad) {
-                cmd.params0.y = 0.0f;
-            }
-            draws.push_back(cmd);
-        }
-
         if (!EmitOffscreenPass(
                 m_layer_pool[static_cast<size_t>(snap_idx)].render_target,
-                m_width, m_height, draws)) {
+                m_width, m_height, m_main_draws)) {
             ReleaseTargetRef(snap_idx);
             return -1;
         }
@@ -2423,23 +2546,54 @@ private:
             return false;
         }
 
-        OffscreenPassNode* node = AcquirePassNode();
-        if (node == nullptr) {
-            return false;
+        const size_t saved_pass_count = m_active_pass_count[m_frame_slot];
+
+        bool has_geometry = false;
+        for (const DrawCommand& cmd : draws) {
+            if (cmd.kind != DrawKind::EffectQuad) {
+                has_geometry = true;
+                break;
+            }
         }
 
-        node->view->setRenderTarget(target_rt);
-        node->view->setViewport({
-            0, 0, static_cast<uint32_t>(view_w), static_cast<uint32_t>(view_h)
-        });
-        node->camera->setProjection(
-            filament::Camera::Projection::ORTHO,
-            0.0, static_cast<double>(view_w),
-            static_cast<double>(view_h), 0.0,
-            -10000.0, 10000.0);
+        // Geometry-rasterizing offscreen passes (borders, rounded corners, clip-masks, gradients)
+        // use a fast 0-draw tile clear followed by a 4x MSAA translucent pass for crisp curves.
+        if (has_geometry && m_color_grading != nullptr) {
+            OffscreenPassNode* clear_node = AcquirePassNode();
+            if (clear_node == nullptr) {
+                RollbackOffscreenPasses(saved_pass_count);
+                return false;
+            }
+            ConfigurePassNode(*clear_node, target_rt, view_w, view_h, false);
+            clear_node->in_scene = true;
+
+            OffscreenPassNode* msaa_node = AcquirePassNode();
+            if (msaa_node == nullptr) {
+                RollbackOffscreenPasses(saved_pass_count);
+                return false;
+            }
+            ConfigurePassNode(*msaa_node, target_rt, view_w, view_h, true);
+            if (!BuildRenderable(msaa_node->renderable, draws, view_w, view_h, true)) {
+                RollbackOffscreenPasses(saved_pass_count);
+                return false;
+            }
+            msaa_node->renderable_built = true;
+            msaa_node->scene->addEntity(msaa_node->renderable);
+            msaa_node->in_scene = true;
+            return true;
+        }
+
+        // Pure fullscreen quad / blur / copy / empty-clear passes use the direct single-pass path.
+        OffscreenPassNode* node = AcquirePassNode();
+        if (node == nullptr) {
+            RollbackOffscreenPasses(saved_pass_count);
+            return false;
+        }
+        ConfigurePassNode(*node, target_rt, view_w, view_h, false);
 
         if (!draws.empty()) {
             if (!BuildRenderable(node->renderable, draws, view_w, view_h, false)) {
+                RollbackOffscreenPasses(saved_pass_count);
                 return false;
             }
             node->renderable_built = true;
@@ -2464,7 +2618,7 @@ private:
         const std::vector<DrawCommand>& draws,
         int target_w,
         int target_h,
-        bool is_main_view) {
+        bool linear_target) {
         if (m_engine == nullptr || m_material == nullptr || draws.empty()) {
             return false;
         }
@@ -2530,9 +2684,12 @@ private:
                     slot.bound_mask = msk_t;
                 }
 
+                filament::math::float4 params0 = cmd.params0;
+                params0.y = linear_target ? 1.0f : 0.0f;
+
                 mi->setParameter("rect", cmd.rect);
                 mi->setParameter("uvRect", cmd.uv_rect);
-                mi->setParameter("params0", cmd.params0);
+                mi->setParameter("params0", params0);
                 mi->setParameter("blurDir", cmd.blur_dir);
                 mi->setParameter("uvClamp", cmd.uv_clamp);
                 mi->setParameter("colorTint", cmd.color_tint);
@@ -2553,7 +2710,7 @@ private:
                 }
 
                 filament::math::float4 params = cmd.grad_params;
-                params.y = is_main_view ? 1.0f : 0.0f;
+                params.y = linear_target ? 1.0f : 0.0f;
 
                 mi->setParameter("transform", cmd.transform);
                 mi->setParameter(
@@ -2578,7 +2735,7 @@ private:
 
                 const float linear_flag = cmd.mask_write
                     ? -1.0f
-                    : (is_main_view ? 1.0f : 0.0f);
+                    : (linear_target ? 1.0f : 0.0f);
 
                 mi->setParameter("transform", cmd.transform);
                 mi->setParameter(
@@ -2629,7 +2786,11 @@ private:
             return nullptr;
         }
 
-        const size_t byte_count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        const uint64_t byte_count_u64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4u;
+        if (byte_count_u64 > kMaxDecodedImageBytes) {
+            return nullptr;
+        }
+        const size_t byte_count = static_cast<size_t>(byte_count_u64);
         auto* copy = new (std::nothrow) uint8_t[byte_count];
         if (copy == nullptr) {
             return nullptr;
@@ -2674,7 +2835,8 @@ private:
             .sampler(filament::Texture::Sampler::SAMPLER_2D)
             .format(filament::Texture::InternalFormat::RGBA8)
             .usage(filament::Texture::Usage::COLOR_ATTACHMENT |
-                   filament::Texture::Usage::SAMPLEABLE)
+                   filament::Texture::Usage::SAMPLEABLE |
+                   filament::Texture::Usage::BLIT_DST)
             .build(*m_engine);
     }
 
@@ -2729,6 +2891,7 @@ private:
                 utils::EntityManager::get().destroy(node.renderable);
             }
             if (node.view != nullptr) {
+                node.view->setColorGrading(nullptr);
                 m_engine->destroy(node.view);
             }
             if (node.camera != nullptr) {
