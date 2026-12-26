@@ -68,13 +68,16 @@ body {
     word-break: break-word;
 }
 
-/* INPUT BAR (Obsidian surface + subtle soft neon border) */
+/* INPUT BAR (Centered horizontally + expands evenly from both sides) */
 
 #input-bar {
     position: absolute;
     display: block;
 
-    left: 6%;
+    left: 0px;
+    right: 0px;
+    margin-left: auto;
+    margin-right: auto;
     bottom: 7.35vw;
 
     width: 14.22vw;
