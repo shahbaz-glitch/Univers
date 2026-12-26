@@ -739,10 +739,10 @@ jobs:
           PYEOF
 
       # ============================================================
-      # 8. CONFIGURE GRADLE, PURE-BLACK STATUS-BAR THEME & ULTRON ACTIVITY (FILE PICKER)
+      # 8. CONFIGURE GRADLE, PURE-BLACK THEME, ULTRON ACTIVITY & ULTRON NET
       # ============================================================
 
-      - name: Configure Gradle project, AppTheme & UltronActivity
+      - name: Configure Gradle project, AppTheme, UltronActivity & UltronNet
         shell: bash
         run: |
           set -euo pipefail
@@ -973,6 +973,400 @@ jobs:
           }
           EOF
 
+          # UltronNet: zero-dependency Android HttpURLConnection bridge (text, JSON, SSE streaming, file upload/download)
+          cat > "${JAVA_PKG_DIR}/UltronNet.java" <<'EOF'
+          package com.shahbazglitch.ultron;
+
+          import android.content.Context;
+          import android.net.ConnectivityManager;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.os.SystemClock;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ThreadFactory;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.concurrent.atomic.AtomicInteger;
+
+          public final class UltronNet {
+              private static final int DEFAULT_CONNECT_TIMEOUT_MS = 15000;
+              private static final int DEFAULT_READ_TIMEOUT_MS = 30000;
+              private static final int DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+              private static final int HARD_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+              private static final int IO_BUFFER_SIZE = 8192;
+              private static final long PROGRESS_INTERVAL_MS = 100L;
+
+              private static final class ActiveCall {
+                  final AtomicBoolean cancelled = new AtomicBoolean(false);
+                  volatile HttpURLConnection connection;
+              }
+
+              private static final ConcurrentHashMap<Long, ActiveCall> ACTIVE = new ConcurrentHashMap<>();
+              private static final AtomicInteger THREAD_SEQ = new AtomicInteger(1);
+              private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool(
+                  new ThreadFactory() {
+                      @Override
+                      public Thread newThread(Runnable r) {
+                          Thread t = new Thread(r, "UltronNet-" + THREAD_SEQ.getAndIncrement());
+                          t.setDaemon(true);
+                          return t;
+                      }
+                  }
+              );
+
+              // Native callbacks (implemented in core/net.cpp).
+              // Note: 'data' buffer is reused after nativeOnChunk returns; copy 'length' bytes immediately.
+              private static native void nativeOnChunk(long requestId, byte[] data, int length);
+              private static native void nativeOnProgress(long requestId, long transferred, long total, boolean isUpload);
+              private static native void nativeOnComplete(
+                  long requestId, int statusCode, byte[] body, String responseHeaders, String error);
+
+              private UltronNet() {}
+
+              public static boolean isNetworkAvailable(Context context) {
+                  if (context == null) {
+                      return false;
+                  }
+                  try {
+                      ConnectivityManager cm =
+                          (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm == null) {
+                          return false;
+                      }
+                      Network net = cm.getActiveNetwork();
+                      if (net == null) {
+                          return false;
+                      }
+                      NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                      return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              public static void request(
+                  final long requestId,
+                  final String method,
+                  final String urlStr,
+                  final String[] headerKeys,
+                  final String[] headerValues,
+                  final byte[] bodyBytes,
+                  final String uploadFilePath,
+                  final String downloadFilePath,
+                  final boolean streamChunks,
+                  final int connectTimeoutMs,
+                  final int readTimeoutMs,
+                  final int maxResponseBytes
+              ) {
+                  if (urlStr == null || urlStr.isEmpty()) {
+                      nativeOnComplete(requestId, -1, null, "", "URL is empty");
+                      return;
+                  }
+
+                  final ActiveCall call = new ActiveCall();
+                  ACTIVE.put(requestId, call);
+
+                  EXECUTOR.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          executeRequest(
+                              requestId, call, method, urlStr,
+                              headerKeys, headerValues, bodyBytes,
+                              uploadFilePath, downloadFilePath, streamChunks,
+                              connectTimeoutMs, readTimeoutMs, maxResponseBytes
+                          );
+                      }
+                  });
+              }
+
+              public static void cancel(long requestId) {
+                  final ActiveCall call = ACTIVE.remove(requestId);
+                  if (call == null) {
+                      return;
+                  }
+                  call.cancelled.set(true);
+                  final HttpURLConnection conn = call.connection;
+                  if (conn != null) {
+                      EXECUTOR.execute(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  conn.disconnect();
+                              } catch (Exception ignored) {
+                              }
+                          }
+                      });
+                  }
+              }
+
+              public static void cancelAll() {
+                  for (Long id : ACTIVE.keySet()) {
+                      cancel(id);
+                  }
+              }
+
+              private static String formatHeaders(Map<String, List<String>> hdrMap) {
+                  if (hdrMap == null || hdrMap.isEmpty()) {
+                      return "";
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  for (Map.Entry<String, List<String>> entry : hdrMap.entrySet()) {
+                      String key = entry.getKey();
+                      List<String> vals = entry.getValue();
+                      if (key == null || vals == null) {
+                          continue;
+                      }
+                      for (String val : vals) {
+                          sb.append(key).append(": ").append(val != null ? val : "").append('\n');
+                      }
+                  }
+                  return sb.toString();
+              }
+
+              private static void executeRequest(
+                  long requestId,
+                  ActiveCall call,
+                  String method,
+                  String urlStr,
+                  String[] headerKeys,
+                  String[] headerValues,
+                  byte[] bodyBytes,
+                  String uploadFilePath,
+                  String downloadFilePath,
+                  boolean streamChunks,
+                  int connectTimeoutMs,
+                  int readTimeoutMs,
+                  int maxResponseBytes
+              ) {
+                  HttpURLConnection conn = null;
+                  try {
+                      if (call.cancelled.get()) {
+                          nativeOnComplete(requestId, -1, null, "", "cancelled");
+                          return;
+                      }
+
+                      final boolean hasUploadFile = uploadFilePath != null && !uploadFilePath.isEmpty();
+                      final boolean hasDownloadFile = downloadFilePath != null && !downloadFilePath.isEmpty();
+                      File uploadFile = null;
+                      if (hasUploadFile) {
+                          uploadFile = new File(uploadFilePath);
+                          if (!uploadFile.isFile() || !uploadFile.canRead()) {
+                              nativeOnComplete(requestId, -1, null, "", "Upload file not readable");
+                              return;
+                          }
+                      }
+
+                      final String safeMethod = (method != null && !method.isEmpty()) ? method.toUpperCase() : "GET";
+                      conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                      call.connection = conn;
+
+                      if (call.cancelled.get()) {
+                          nativeOnComplete(requestId, -1, null, "", "cancelled");
+                          return;
+                      }
+
+                      conn.setRequestMethod(safeMethod);
+                      conn.setInstanceFollowRedirects(true);
+                      conn.setUseCaches(false);
+                      conn.setConnectTimeout(connectTimeoutMs > 0 ? connectTimeoutMs : DEFAULT_CONNECT_TIMEOUT_MS);
+                      conn.setReadTimeout(readTimeoutMs >= 0 ? readTimeoutMs : DEFAULT_READ_TIMEOUT_MS);
+
+                      boolean hasAcceptEncoding = false;
+                      if (headerKeys != null && headerValues != null) {
+                          int count = Math.min(headerKeys.length, headerValues.length);
+                          for (int i = 0; i < count; ++i) {
+                              String k = headerKeys[i];
+                              if (k == null || k.isEmpty()) {
+                                  continue;
+                              }
+                              if ("accept-encoding".equalsIgnoreCase(k)) {
+                                  hasAcceptEncoding = true;
+                              }
+                              conn.setRequestProperty(k, headerValues[i] != null ? headerValues[i] : "");
+                          }
+                      }
+                      if (streamChunks && !hasAcceptEncoding) {
+                          // Prevent gzip buffering so SSE/streaming chunks arrive immediately
+                          conn.setRequestProperty("Accept-Encoding", "identity");
+                      }
+
+                      // Upload request body
+                      if (hasUploadFile) {
+                          long totalLen = uploadFile.length();
+                          conn.setDoOutput(true);
+                          conn.setFixedLengthStreamingMode(totalLen);
+                          try (InputStream fis = new FileInputStream(uploadFile);
+                               OutputStream os = conn.getOutputStream()) {
+                              byte[] buf = new byte[IO_BUFFER_SIZE];
+                              long sent = 0;
+                              long lastReport = 0;
+                              int n;
+                              while ((n = fis.read(buf)) != -1) {
+                                  if (call.cancelled.get()) {
+                                      nativeOnComplete(requestId, -1, null, "", "cancelled");
+                                      return;
+                                  }
+                                  os.write(buf, 0, n);
+                                  sent += n;
+                                  long now = SystemClock.uptimeMillis();
+                                  if (now - lastReport >= PROGRESS_INTERVAL_MS || sent == totalLen) {
+                                      lastReport = now;
+                                      nativeOnProgress(requestId, sent, totalLen, true);
+                                  }
+                              }
+                              os.flush();
+                          }
+                      } else if (bodyBytes != null && bodyBytes.length > 0) {
+                          conn.setDoOutput(true);
+                          conn.setFixedLengthStreamingMode(bodyBytes.length);
+                          try (OutputStream os = conn.getOutputStream()) {
+                              os.write(bodyBytes);
+                              os.flush();
+                          }
+                      } else if ("POST".equals(safeMethod) || "PUT".equals(safeMethod) || "PATCH".equals(safeMethod)) {
+                          conn.setDoOutput(true);
+                          conn.setFixedLengthStreamingMode(0);
+                      }
+
+                      if (call.cancelled.get()) {
+                          nativeOnComplete(requestId, -1, null, "", "cancelled");
+                          return;
+                      }
+
+                      int statusCode = conn.getResponseCode();
+                      String responseHeaders = formatHeaders(conn.getHeaderFields());
+                      long contentLength = conn.getContentLengthLong();
+                      InputStream rawStream = (statusCode >= 400) ? conn.getErrorStream() : conn.getInputStream();
+
+                      if (rawStream == null) {
+                          nativeOnComplete(requestId, statusCode, new byte[0], responseHeaders, "");
+                          return;
+                      }
+
+                      try (InputStream in = rawStream) {
+                          byte[] buf = new byte[IO_BUFFER_SIZE];
+
+                          if (hasDownloadFile && statusCode >= 200 && statusCode < 300) {
+                              File outFile = new File(downloadFilePath);
+                              File parent = outFile.getParentFile();
+                              if (parent != null && !parent.exists()) {
+                                  parent.mkdirs();
+                              }
+                              File partFile = new File(outFile.getAbsolutePath() + ".part");
+                              boolean completed = false;
+                              try (OutputStream fos = new FileOutputStream(partFile)) {
+                                  long received = 0;
+                                  long lastReport = 0;
+                                  int n;
+                                  while ((n = in.read(buf)) != -1) {
+                                      if (call.cancelled.get()) {
+                                          nativeOnComplete(requestId, -1, null, "", "cancelled");
+                                          return;
+                                      }
+                                      fos.write(buf, 0, n);
+                                      received += n;
+                                      long now = SystemClock.uptimeMillis();
+                                      if (now - lastReport >= PROGRESS_INTERVAL_MS ||
+                                          (contentLength > 0 && received == contentLength)) {
+                                          lastReport = now;
+                                          nativeOnProgress(requestId, received, contentLength, false);
+                                      }
+                                  }
+                                  fos.flush();
+                                  completed = true;
+                              } finally {
+                                  if (!completed && partFile.exists()) {
+                                      partFile.delete();
+                                  }
+                              }
+                              if (!partFile.renameTo(outFile)) {
+                                  if (outFile.exists()) {
+                                      outFile.delete();
+                                  }
+                                  if (!partFile.renameTo(outFile)) {
+                                      partFile.delete();
+                                      throw new IOException("Failed to save downloaded file");
+                                  }
+                              }
+                              nativeOnComplete(requestId, statusCode, new byte[0], responseHeaders, "");
+                              return;
+                          }
+
+                          if (streamChunks && statusCode >= 200 && statusCode < 300) {
+                              int n;
+                              while ((n = in.read(buf)) != -1) {
+                                  if (call.cancelled.get()) {
+                                      nativeOnComplete(requestId, -1, null, "", "cancelled");
+                                      return;
+                                  }
+                                  if (n > 0) {
+                                      nativeOnChunk(requestId, buf, n);
+                                  }
+                              }
+                              nativeOnComplete(requestId, statusCode, new byte[0], responseHeaders, "");
+                              return;
+                          }
+
+                          // Buffered response (also used for HTTP >= 400 error bodies)
+                          int cap = (maxResponseBytes > 0)
+                              ? Math.min(maxResponseBytes, HARD_MAX_RESPONSE_BYTES)
+                              : DEFAULT_MAX_RESPONSE_BYTES;
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          int total = 0;
+                          int n;
+                          while ((n = in.read(buf)) != -1) {
+                              if (call.cancelled.get()) {
+                                  nativeOnComplete(requestId, -1, null, "", "cancelled");
+                                  return;
+                              }
+                              if (total + n > cap) {
+                                  nativeOnComplete(
+                                      requestId, -1, null, responseHeaders,
+                                      "Response exceeded size limit (" + cap + " bytes)"
+                                  );
+                                  return;
+                              }
+                              baos.write(buf, 0, n);
+                              total += n;
+                          }
+                          nativeOnComplete(requestId, statusCode, baos.toByteArray(), responseHeaders, "");
+                      }
+                  } catch (Exception e) {
+                      if (call.cancelled.get()) {
+                          nativeOnComplete(requestId, -1, null, "", "cancelled");
+                      } else {
+                          String msg = e.getMessage();
+                          nativeOnComplete(
+                              requestId, -1, null, "",
+                              (msg != null && !msg.isEmpty()) ? msg : e.getClass().getSimpleName()
+                          );
+                      }
+                  } finally {
+                      ACTIVE.remove(requestId);
+                      if (conn != null) {
+                          try {
+                              conn.disconnect();
+                          } catch (Exception ignored) {
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
       # ============================================================
       # 9. ADAPTIVE + LEGACY LAUNCHER ICON (assets/ultron.png)
       # ============================================================
@@ -1048,7 +1442,7 @@ jobs:
           echo "Adaptive + legacy icons generated from: ${ICON_SOURCE}"
 
       # ============================================================
-      # 10. ANDROID MANIFEST (CAMERA + VIBRATE + ULTRON ACTIVITY)
+      # 10. ANDROID MANIFEST (INTERNET + CAMERA + VIBRATE + ULTRON ACTIVITY)
       # ============================================================
 
       - name: Generate Android manifest
@@ -1072,15 +1466,20 @@ jobs:
               <uses-feature android:name="android.hardware.usb.host" android:required="false" />
               <uses-feature android:name="android.hardware.type.pc" android:required="false" />
 
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.VIBRATE" />
 
+              <!-- usesCleartextTraffic allows local LAN HTTP AI servers (e.g. Ollama on http://192.168.x.x).
+                   Disable or remove this attribute for public release if only HTTPS endpoints are used. -->
               <application
                   android:label="@string/app_name"
                   android:icon="@mipmap/ic_launcher"
                   android:allowBackup="true"
                   android:theme="@style/AppTheme"
                   android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="true"
                   android:enableOnBackInvokedCallback="false">
 
                   <activity
@@ -1212,6 +1611,7 @@ jobs:
           test -f "${NATIVE_DIR}/third_party/stb_image.h"
           test -f "${ANDROID_PROJECT}/app/src/main/res/values/styles.xml"
           test -f "${ANDROID_PROJECT}/app/src/main/java/com/shahbazglitch/ultron/UltronActivity.java"
+          test -f "${ANDROID_PROJECT}/app/src/main/java/com/shahbazglitch/ultron/UltronNet.java"
           test -f "${FILAMENT_CACHE}/lib/${ANDROID_ABI}/libfilament.a"
           test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
 
@@ -1271,6 +1671,7 @@ jobs:
           grep -q "uses-gl-es: '0x30002'" "${BADGING}"
           grep -Eq "(sdkVersion|minSdkVersion):'${ANDROID_MIN_SDK}'" "${BADGING}"
           grep -q "targetSdkVersion:'${ANDROID_API}'" "${BADGING}"
+          grep -q "android.permission.INTERNET" "${BADGING}"
           grep -q "android.permission.CAMERA" "${BADGING}"
 
           unzip -Z1 "${APK}" > "${APK_CONTENTS}"
