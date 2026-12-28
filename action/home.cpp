@@ -188,6 +188,7 @@ enum class TouchTarget {
     InputGuard,
     ChatArea,
     SendButton,
+    StopButton,
     WingHit
 };
 
@@ -351,6 +352,19 @@ bool IsOverlayActive(const InputState& state) {
 
 bool IsBarExpanded(const InputState& state) {
     return state.bar != nullptr && state.bar->IsClassSet("expanded");
+}
+
+bool IsAiGenerating(const InputState& state) {
+    return state.active_ai_id != 0 && state.active_ai_element != nullptr;
+}
+
+void SyncGeneratingClass(const InputState& state) {
+    if (state.bar != nullptr) {
+        const bool generating = IsAiGenerating(state);
+        if (state.bar->IsClassSet("generating") != generating) {
+            state.bar->SetClass("generating", generating);
+        }
+    }
 }
 
 void ClearCarriedMomentum(InputState& state) {
@@ -555,6 +569,7 @@ bool BindFromContext() {
         state.input       = static_cast<Rml::ElementFormControlTextArea*>(input);
 
         ConfigureChatArea(state);
+        SyncGeneratingClass(state);
         SyncInsetsFromKeyboard(state);
         SyncViewportAndChatLayout(state, false);
         return true;
@@ -667,6 +682,7 @@ void RemoveTurnSpacer(InputState& state) {
 void ClearAllChatBubbles(InputState& state) {
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+    SyncGeneratingClass(state);
     state.anchor_bubble = nullptr;
     state.anchor_stick_active = false;
     state.turn_spacer = nullptr;
@@ -2242,6 +2258,7 @@ void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
     NotifyAiReset();
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+    SyncGeneratingClass(state);
     state.anchor_bubble = nullptr;
     state.anchor_stick_active = false;
     RemoveTurnSpacer(state);
@@ -2358,6 +2375,7 @@ void SendCurrentMessage(InputState& state) {
         state.active_ai_element->SetClass(kAiEphemeralClass, true);
         state.active_ai_element = nullptr;
         state.active_ai_id = 0;
+        SyncGeneratingClass(state);
     }
 
     state.anchor_bubble = nullptr;
@@ -2397,6 +2415,44 @@ void SendCurrentMessage(InputState& state) {
 
     if (g_ai_send_callback != nullptr) {
         g_ai_send_callback(message.c_str());
+    }
+}
+
+void StopAiGeneration(InputState& state) {
+    if (!IsAiGenerating(state)) {
+        return;
+    }
+
+    if (g_ai_intercept_callback != nullptr) {
+        g_ai_intercept_callback("/stop");
+    }
+
+    // Fallback in case the interceptor did not clear the active stream synchronously.
+    if (IsAiGenerating(state)) {
+        if (state.active_ai_element != nullptr) {
+            const Rml::String current = GetDirectText(state.active_ai_element);
+            if (current.empty() || current == "...") {
+                if (state.chat != nullptr &&
+                    state.active_ai_element->GetParentNode() == state.chat) {
+                    state.chat->RemoveChild(state.active_ai_element);
+                }
+            } else {
+                state.active_ai_element->SetClass(kAiEphemeralClass, true);
+            }
+        }
+        state.active_ai_element = nullptr;
+        state.active_ai_id = 0;
+        SyncGeneratingClass(state);
+
+        if (state.document != nullptr) {
+            state.document->UpdateDocument();
+        }
+        if (state.chat != nullptr) {
+            HideNativeScrollbars(state.chat);
+            if (state.anchor_bubble != nullptr) {
+                SyncTurnSpacer(state);
+            }
+        }
     }
 }
 
@@ -2905,6 +2961,7 @@ uint64_t SvcBeginAiMessage(const char* initial_text) {
         state.active_ai_element->SetClass(kAiEphemeralClass, true);
         state.active_ai_element = nullptr;
         state.active_ai_id = 0;
+        SyncGeneratingClass(state);
     }
 
     ConfigureChatArea(state);
@@ -2920,6 +2977,7 @@ uint64_t SvcBeginAiMessage(const char* initial_text) {
     }
     state.active_ai_element = block;
     state.active_ai_id = id;
+    SyncGeneratingClass(state);
 
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
@@ -2980,6 +3038,7 @@ void SvcFinishAiMessage(uint64_t id, bool save_to_history) {
     Rml::Element* block = state.active_ai_element;
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+    SyncGeneratingClass(state);
 
     if (block != nullptr) {
         block->SetClass(kAiEphemeralClass, !save_to_history);
@@ -2999,6 +3058,7 @@ void SvcRemoveAiMessage(uint64_t id) {
     Rml::Element* block = state.active_ai_element;
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+    SyncGeneratingClass(state);
 
     if (block->GetParentNode() == state.chat) {
         state.chat->RemoveChild(block);
@@ -3201,6 +3261,10 @@ public:
             const float send_pad = std::max(8.0f, control_height * 0.18f);
 
             if (expanded &&
+                IsAiGenerating(state) &&
+                is_point_inside(state.send_button, send_pad)) {
+                target = TouchTarget::StopButton;
+            } else if (expanded &&
                 HasVisibleText(state.input->GetValue()) &&
                 is_point_inside(state.send_button, send_pad)) {
                 target = TouchTarget::SendButton;
@@ -3310,6 +3374,7 @@ public:
 
         if (event.type == SDL_EVENT_FINGER_MOTION) {
             if (state.touch_target == TouchTarget::SendButton ||
+                state.touch_target == TouchTarget::StopButton ||
                 state.touch_target == TouchTarget::WingHit ||
                 state.touch_target == TouchTarget::InputGuard ||
                 state.long_press_triggered) {
@@ -3414,6 +3479,16 @@ public:
 
             if (target == TouchTarget::InputGuard) {
                 ResetTouchScroll(state);
+                return true;
+            }
+
+            if (target == TouchTarget::StopButton) {
+                const float release_slop = std::max(18.0f, control_height * 0.45f);
+                const bool still_on_button = is_point_inside(state.send_button, release_slop);
+                ResetTouchScroll(state);
+                if (still_on_button) {
+                    StopAiGeneration(state);
+                }
                 return true;
             }
 
@@ -3789,7 +3864,11 @@ private:
         TrackHandle(api::on(state.send_button, "click", [](Rml::Event& ev) {
             InputState& st = State();
             if (!IsOverlayActive(st)) {
-                SendCurrentMessage(st);
+                if (IsAiGenerating(st)) {
+                    StopAiGeneration(st);
+                } else {
+                    SendCurrentMessage(st);
+                }
                 ev.StopPropagation();
             }
         }));
