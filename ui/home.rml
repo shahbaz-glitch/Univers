@@ -273,6 +273,61 @@ body {
     opacity: 1;
 }
 
+/* ATOM SEED (Shown only while #input-bar has .generating during AI reply) */
+
+@keyframes atom-spin {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+}
+
+@keyframes atom-pulse {
+    from { transform: scale(1); opacity: 1; }
+    to   { transform: scale(0.45); opacity: 0.35; }
+}
+
+#send-button .stop-icon {
+    position: absolute;
+    left: 0px;
+    top: 0px;
+    width: 100%;
+    height: 100%;
+    display: none;
+    pointer-events: none;
+}
+
+#send-button .atom-hex-layer,
+#send-button .atom-core-layer {
+    position: absolute;
+    left: 0px;
+    top: 0px;
+    width: 100%;
+    height: 100%;
+    transform-origin: 50% 50%;
+}
+
+#send-button .stop-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+#input-bar.generating #send-button .pulse-icon,
+#input-bar.generating #send-button .arrow-icon {
+    opacity: 0;
+}
+
+#input-bar.generating #send-button .stop-icon {
+    display: block;
+}
+
+#input-bar.generating #send-button .atom-hex-layer {
+    animation: 1.5s linear 0s infinite atom-spin;
+}
+
+#input-bar.generating #send-button .atom-core-layer {
+    animation: 1s linear 0s infinite alternate atom-pulse;
+}
+
 /* TEXT SELECTION OVERLAY (Input Bar + AI Responses) */
 
 #sel-highlight-layer {
@@ -543,6 +598,27 @@ body {
                     stroke-width="1.3"
                     stroke-linecap="round"/>
             </svg>
+        </div>
+
+        <div class="stop-icon">
+            <div class="atom-hex-layer">
+                <svg viewBox="0 0 38 38" xmlns="http://www.w3.org/2000/svg">
+                    <path
+                        d="M19 5L31 12L31 26L19 33L7 26L7 12Z"
+                        fill="#51dcff"
+                        fill-opacity="0.14"
+                        stroke="#56eaff"
+                        stroke-width="1.5"
+                        stroke-linejoin="round"/>
+                    <circle cx="19" cy="19" r="2.4" fill="#70eaff" fill-opacity="0.75"/>
+                </svg>
+            </div>
+            <div class="atom-core-layer">
+                <svg viewBox="0 0 38 38" xmlns="http://www.w3.org/2000/svg">
+                    <circle cx="19" cy="19" r="8" fill="#00bfff" fill-opacity="0.22"/>
+                    <circle cx="19" cy="19" r="3.6" fill="#67eaff"/>
+                </svg>
+            </div>
         </div>
 
     </div>
