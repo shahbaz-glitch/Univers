@@ -52,15 +52,19 @@ struct ChatService {
     void (*append_ai_message)(const char* text) = nullptr;
 };
 
-using ChatAiSendFn  = void (*)(const char* message);
-using ChatAiResetFn = void (*)();
+using ChatAiSendFn      = void (*)(const char* message);
+using ChatAiResetFn     = void (*)();
+using ChatAiInterceptFn = bool (*)(const char* message);
 
 struct ChatAiService {
     uint32_t version = 1;
     void (*set_callbacks)(ChatAiSendFn on_send, ChatAiResetFn on_reset) = nullptr;
+    void (*set_command_interceptor)(ChatAiInterceptFn on_command) = nullptr;
     uint64_t (*begin_ai_message)(const char* initial_text) = nullptr;
     void (*update_ai_message)(uint64_t id, const char* text) = nullptr;
+    void (*finish_ai_message)(uint64_t id) = nullptr;
     void (*remove_ai_message)(uint64_t id) = nullptr;
+    void (*new_chat)() = nullptr;
 };
 
 namespace {
@@ -71,6 +75,7 @@ constexpr char kScrollId[]     = "input-scroll";
 constexpr char kInputId[]      = "message-input";
 constexpr char kSendButtonId[] = "send-button";
 constexpr char kChatId[]       = "chat-area";
+constexpr char kSpacerClass[]  = "ai-turn-spacer";
 
 constexpr float kControlUnits    = 14.22f;
 constexpr float kBarBottomUnits  = 7.35f;
@@ -116,6 +121,7 @@ ChatHistorySyncFn g_history_sync_callback = nullptr;
 ChatNewSessionFn  g_new_session_callback  = nullptr;
 ChatAiSendFn      g_ai_send_callback      = nullptr;
 ChatAiResetFn     g_ai_reset_callback     = nullptr;
+ChatAiInterceptFn g_ai_intercept_callback = nullptr;
 uint64_t          g_next_ai_message_id    = 1;
 
 enum class TouchTarget {
@@ -138,6 +144,11 @@ struct TouchSample {
     float y = 0.0f;
 };
 
+struct EditBackupItem {
+    bool is_ai = false;
+    Rml::String text;
+};
+
 struct InputState {
     Rml::ElementDocument* document = nullptr;
 
@@ -151,6 +162,11 @@ struct InputState {
 
     Rml::Element* active_ai_element = nullptr;
     uint64_t active_ai_id = 0;
+
+    Rml::Element* anchor_bubble = nullptr;
+    bool anchor_stick_active = false;
+    Rml::Element* turn_spacer = nullptr;
+    float turn_spacer_height = -1.0f;
 
     bool word_break_configured = false;
     bool chat_area_configured = false;
@@ -219,11 +235,12 @@ struct InputState {
     bool edit_active = false;
     bool entering_edit = false;
     float edit_saved_scroll_top = 0.0f;
-    std::vector<Rml::String> edit_backup_texts;
+    std::vector<EditBackupItem> edit_backup_items;
 
     ScrollAnimMode anim_mode = ScrollAnimMode::None;
     TouchTarget anim_target = TouchTarget::None;
     bool anim_goal_is_bottom = false;
+    bool anim_goal_is_anchor = false;
     double anim_scroll_pos = 0.0;
     float anim_velocity = 0.0f;
     float anim_goal_scroll = 0.0f;
@@ -277,6 +294,7 @@ void StopScrollAnimation(InputState& state) {
     state.anim_mode = ScrollAnimMode::None;
     state.anim_target = TouchTarget::None;
     state.anim_goal_is_bottom = false;
+    state.anim_goal_is_anchor = false;
     state.anim_velocity = 0.0f;
 }
 
@@ -409,6 +427,10 @@ void SyncViewportAndChatLayout(InputState& state, bool from_ime_step = false);
 void SyncInsetsFromKeyboard(InputState& state);
 void StartSmoothScrollToBottom(InputState& state);
 void StartSmoothScrollToPosition(InputState& state, float goal_scroll);
+void StartSmoothScrollToAnchor(InputState& state);
+void RemoveTurnSpacer(InputState& state);
+void SyncTurnSpacer(InputState& state);
+float ComputeAnchorScrollTop(const InputState& state);
 int CountWrappedLines(Rml::ElementText* text_element, float available_width, float cursor_width);
 void UpdateInput(InputState& state);
 void SendCurrentMessage(InputState& state);
@@ -418,6 +440,7 @@ void ResetOverscrollImmediate(InputState& state);
 void RelayoutAllChatBubbles(InputState& state);
 void HideNativeScrollbars(Rml::Element* container);
 Rml::Element* AppendChatBubble(InputState& state, const Rml::String& message);
+Rml::Element* AppendAiResponseBlock(InputState& state, const Rml::String& message);
 float GetMaxChatScroll(const InputState& state);
 
 // -----------------------------------------------------------------------------
@@ -496,20 +519,23 @@ Rml::Element* GetBubbleContentElement(Rml::Element* bubble) {
     return bubble;
 }
 
-Rml::String GetBubbleText(Rml::Element* bubble) {
-    Rml::Element* content = GetBubbleContentElement(bubble);
-    if (!content) {
+Rml::String GetDirectText(Rml::Element* element) {
+    if (!element) {
         return {};
     }
     Rml::String result;
-    const int child_count = content->GetNumChildren(true);
+    const int child_count = element->GetNumChildren(true);
     for (int i = 0; i < child_count; ++i) {
-        Rml::Element* child = content->GetChild(i);
+        Rml::Element* child = element->GetChild(i);
         if (child && child->GetTagName() == "#text") {
             result += static_cast<Rml::ElementText*>(child)->GetText();
         }
     }
     return result;
+}
+
+Rml::String GetBubbleText(Rml::Element* bubble) {
+    return GetDirectText(GetBubbleContentElement(bubble));
 }
 
 Rml::Element* FindChatBubbleAncestor(Rml::Element* element) {
@@ -536,9 +562,26 @@ bool HasChatMessages(const InputState& state) {
     return false;
 }
 
+void RemoveTurnSpacer(InputState& state) {
+    if (state.turn_spacer != nullptr) {
+        Rml::Element* spacer = state.turn_spacer;
+        state.turn_spacer = nullptr;
+        state.turn_spacer_height = -1.0f;
+        if (state.chat != nullptr && spacer->GetParentNode() == state.chat) {
+            state.chat->RemoveChild(spacer);
+        }
+    } else {
+        state.turn_spacer_height = -1.0f;
+    }
+}
+
 void ClearAllChatBubbles(InputState& state) {
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+    state.anchor_bubble = nullptr;
+    state.anchor_stick_active = false;
+    state.turn_spacer = nullptr;
+    state.turn_spacer_height = -1.0f;
 
     if (!state.chat) {
         return;
@@ -549,7 +592,10 @@ void ClearAllChatBubbles(InputState& state) {
 
     for (int i = 0; i < child_count; ++i) {
         Rml::Element* child = state.chat->GetChild(i);
-        if (child && (child->IsClassSet("chat-message") || child->IsClassSet("ai-message"))) {
+        if (child &&
+            (child->IsClassSet("chat-message") ||
+             child->IsClassSet("ai-message") ||
+             child->IsClassSet(kSpacerClass))) {
             to_remove.push_back(child);
         }
     }
@@ -681,6 +727,110 @@ float GetDpRatio(const InputState& state) {
 }
 
 // -----------------------------------------------------------------------------
+// Turn Anchor & Temporary Spacer (Question Pins at Top While AI Streams)
+// -----------------------------------------------------------------------------
+
+float GetChatContentHeight(const InputState& state) {
+    if (!state.chat) {
+        return 0.0f;
+    }
+    const float content_h = state.chat->GetBox().GetSize(Rml::BoxArea::Content).y;
+    if (content_h > kGeometryEpsilon) {
+        return content_h;
+    }
+    return std::max(0.0f, state.chat->GetClientHeight());
+}
+
+float ComputeAnchorScrollTop(const InputState& state) {
+    if (!state.chat || !state.anchor_bubble ||
+        state.anchor_bubble->GetParentNode() != state.chat) {
+        return 0.0f;
+    }
+    const float chat_content_top = state.chat->GetAbsoluteOffset(Rml::BoxArea::Content).y;
+    const float bubble_top       = state.anchor_bubble->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+    const float current_scroll   = state.chat->GetScrollTop();
+    return std::max(0.0f, current_scroll + (bubble_top - chat_content_top));
+}
+
+void SyncTurnSpacer(InputState& state) {
+    if (!state.document || !state.chat || !state.anchor_bubble) {
+        RemoveTurnSpacer(state);
+        return;
+    }
+    if (state.anchor_bubble->GetParentNode() != state.chat) {
+        state.anchor_bubble = nullptr;
+        state.anchor_stick_active = false;
+        RemoveTurnSpacer(state);
+        return;
+    }
+
+    const float chat_content_h = GetChatContentHeight(state);
+    if (chat_content_h <= kGeometryEpsilon) {
+        return;
+    }
+
+    const float anchor_y = state.anchor_bubble->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+    float last_bottom =
+        anchor_y +
+        state.anchor_bubble->GetBox().GetSize(Rml::BoxArea::Border).y +
+        state.anchor_bubble->GetBox().GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Bottom);
+
+    const int child_count = state.chat->GetNumChildren(false);
+    for (int i = child_count - 1; i >= 0; --i) {
+        Rml::Element* child = state.chat->GetChild(i);
+        if (!child || child == state.turn_spacer) {
+            continue;
+        }
+        last_bottom =
+            child->GetAbsoluteOffset(Rml::BoxArea::Border).y +
+            child->GetBox().GetSize(Rml::BoxArea::Border).y +
+            child->GetBox().GetEdge(Rml::BoxArea::Margin, Rml::BoxEdge::Bottom);
+        break;
+    }
+
+    const float below_anchor_h = std::max(0.0f, last_bottom - anchor_y);
+    const float needed_spacer  = std::max(0.0f, std::ceil(chat_content_h - below_anchor_h));
+
+    if (needed_spacer <= kGeometryEpsilon) {
+        if (state.turn_spacer != nullptr) {
+            RemoveTurnSpacer(state);
+            state.document->UpdateDocument();
+            HideNativeScrollbars(state.chat);
+        }
+        return;
+    }
+
+    bool changed = false;
+    if (state.turn_spacer == nullptr) {
+        Rml::ElementPtr spacer = state.document->CreateElement("div");
+        if (!spacer) {
+            return;
+        }
+        spacer->SetClass(kSpacerClass, true);
+        spacer->SetProperty("display", "block");
+        spacer->SetProperty("width", "100%");
+        spacer->SetProperty("margin", "0px");
+        spacer->SetProperty("padding", "0px");
+        spacer->SetProperty("border", "0px");
+        spacer->SetProperty("background-color", "transparent");
+        spacer->SetProperty("pointer-events", "none");
+        spacer->SetProperty("height", Pixels(needed_spacer));
+        state.turn_spacer = state.chat->AppendChild(std::move(spacer));
+        state.turn_spacer_height = needed_spacer;
+        changed = (state.turn_spacer != nullptr);
+    } else if (std::fabs(needed_spacer - state.turn_spacer_height) > kGeometryEpsilon) {
+        state.turn_spacer->SetProperty("height", Pixels(needed_spacer));
+        state.turn_spacer_height = needed_spacer;
+        changed = true;
+    }
+
+    if (changed) {
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Bottom-Edge Overscroll Navigation (New Chat)
 // -----------------------------------------------------------------------------
 
@@ -741,7 +891,7 @@ void StartNewChatSession(InputState& state) {
 
     if (state.edit_active) {
         state.edit_active = false;
-        state.edit_backup_texts.clear();
+        state.edit_backup_items.clear();
     }
 
     ClearAllChatBubbles(state);
@@ -832,6 +982,13 @@ void SyncViewportAndChatLayout(InputState& state, bool from_ime_step) {
         state.anim_target == TouchTarget::ChatArea &&
         state.anim_goal_is_bottom;
 
+    const bool ease_to_anchor =
+        state.anchor_bubble != nullptr &&
+        state.anchor_stick_active &&
+        state.anim_mode == ScrollAnimMode::EaseToTarget &&
+        state.anim_target == TouchTarget::ChatArea &&
+        state.anim_goal_is_anchor;
+
     const bool was_at_bottom =
         !user_touching_chat &&
         (ease_to_bottom ||
@@ -854,9 +1011,28 @@ void SyncViewportAndChatLayout(InputState& state, bool from_ime_step) {
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
 
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+    }
+
     const float new_max_scroll = GetMaxChatScroll(state);
 
-    if (was_at_bottom) {
+    if (ease_to_anchor) {
+        state.anim_goal_scroll = std::clamp(ComputeAnchorScrollTop(state), 0.0f, new_max_scroll);
+        if (state.chat->GetScrollTop() > new_max_scroll + kGeometryEpsilon) {
+            state.chat->SetScrollTop(new_max_scroll);
+            state.anim_scroll_pos = new_max_scroll;
+        }
+    } else if (state.anchor_bubble != nullptr &&
+               state.anchor_stick_active &&
+               !user_touching_chat &&
+               state.anim_mode == ScrollAnimMode::None) {
+        const float anchor_scroll = std::clamp(ComputeAnchorScrollTop(state), 0.0f, new_max_scroll);
+        state.chat->SetScrollTop(anchor_scroll);
+        if (state.anim_target == TouchTarget::ChatArea) {
+            state.anim_scroll_pos = anchor_scroll;
+        }
+    } else if (was_at_bottom) {
         if (ease_to_bottom) {
             state.anim_goal_scroll = new_max_scroll;
             if (state.chat->GetScrollTop() > new_max_scroll + kGeometryEpsilon) {
@@ -1089,6 +1265,10 @@ void ToggleBubbleExpanded(InputState& state, Rml::Element* bubble) {
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
 
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+    }
+
     const float max_scroll     = GetMaxChatScroll(state);
     const float current_scroll = state.chat->GetScrollTop();
 
@@ -1154,6 +1334,10 @@ void RelayoutAllChatBubbles(InputState& state) {
         state.document->UpdateDocument();
         HideNativeScrollbars(state.chat);
     }
+
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+    }
     state.last_chat_width = chat_width;
 }
 
@@ -1187,6 +1371,9 @@ Rml::Element* AppendChatBubble(InputState& state, const Rml::String& message) {
         bubble->AppendChild(std::move(text_node));
     }
 
+    if (state.turn_spacer != nullptr && state.turn_spacer->GetParentNode() == state.chat) {
+        return state.chat->InsertBefore(std::move(bubble), state.turn_spacer);
+    }
     return state.chat->AppendChild(std::move(bubble));
 }
 
@@ -1205,6 +1392,10 @@ Rml::Element* AppendAiResponseBlock(InputState& state, const Rml::String& messag
 
     if (Rml::ElementPtr text_node = state.document->CreateTextNode(message)) {
         block->AppendChild(std::move(text_node));
+    }
+
+    if (state.turn_spacer != nullptr && state.turn_spacer->GetParentNode() == state.chat) {
+        return state.chat->InsertBefore(std::move(block), state.turn_spacer);
     }
     return state.chat->AppendChild(std::move(block));
 }
@@ -1424,6 +1615,7 @@ void StartMomentumScroll(
     state.anim_mode = ScrollAnimMode::Momentum;
     state.anim_target = target;
     state.anim_goal_is_bottom = false;
+    state.anim_goal_is_anchor = false;
     state.anim_scroll_pos = static_cast<double>(current_scroll);
     state.anim_velocity = clamped_velocity;
 }
@@ -1444,6 +1636,7 @@ void StartSmoothScrollToBottom(InputState& state) {
     state.anim_mode = ScrollAnimMode::EaseToTarget;
     state.anim_target = TouchTarget::ChatArea;
     state.anim_goal_is_bottom = true;
+    state.anim_goal_is_anchor = false;
     state.anim_scroll_pos = static_cast<double>(current_scroll);
     state.anim_goal_scroll = goal_scroll;
     state.anim_velocity = 0.0f;
@@ -1466,6 +1659,30 @@ void StartSmoothScrollToPosition(InputState& state, float goal_scroll) {
     state.anim_mode = ScrollAnimMode::EaseToTarget;
     state.anim_target = TouchTarget::ChatArea;
     state.anim_goal_is_bottom = false;
+    state.anim_goal_is_anchor = false;
+    state.anim_scroll_pos = static_cast<double>(current_scroll);
+    state.anim_goal_scroll = clamped_goal;
+    state.anim_velocity = 0.0f;
+}
+
+void StartSmoothScrollToAnchor(InputState& state) {
+    if (!state.chat || !state.anchor_bubble) {
+        return;
+    }
+    const float max_scroll     = GetMaxChatScroll(state);
+    const float clamped_goal   = std::clamp(ComputeAnchorScrollTop(state), 0.0f, max_scroll);
+    const float current_scroll = state.chat->GetScrollTop();
+
+    if (std::fabs(clamped_goal - current_scroll) <= kGeometryEpsilon) {
+        StopScrollAnimation(state);
+        state.chat->SetScrollTop(clamped_goal);
+        return;
+    }
+
+    state.anim_mode = ScrollAnimMode::EaseToTarget;
+    state.anim_target = TouchTarget::ChatArea;
+    state.anim_goal_is_bottom = false;
+    state.anim_goal_is_anchor = true;
     state.anim_scroll_pos = static_cast<double>(current_scroll);
     state.anim_goal_scroll = clamped_goal;
     state.anim_velocity = 0.0f;
@@ -1599,16 +1816,20 @@ void CancelEdit(InputState& state, bool restore_scroll) {
     ResetLastBubbleTap(state);
     state.edit_active = false;
 
-    std::vector<Rml::String> backup = std::move(state.edit_backup_texts);
-    state.edit_backup_texts.clear();
+    std::vector<EditBackupItem> backup = std::move(state.edit_backup_items);
+    state.edit_backup_items.clear();
 
     if (backup.empty() || !state.document || !state.chat) {
         return;
     }
 
     ConfigureChatArea(state);
-    for (const Rml::String& text : backup) {
-        AppendChatBubble(state, text);
+    for (const EditBackupItem& item : backup) {
+        if (item.is_ai) {
+            AppendAiResponseBlock(state, item.text);
+        } else {
+            AppendChatBubble(state, item.text);
+        }
     }
 
     state.document->UpdateDocument();
@@ -1636,39 +1857,53 @@ void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
     }
 
     std::vector<Rml::Element*> to_remove;
-    std::vector<Rml::String> backup_texts;
+    std::vector<EditBackupItem> backup_items;
 
     bool found_target = false;
     const int child_count = state.chat->GetNumChildren(false);
     for (int i = 0; i < child_count; ++i) {
         Rml::Element* child = state.chat->GetChild(i);
-        if (!child || !child->IsClassSet("chat-message")) {
+        if (!child) {
             continue;
         }
-        if (child == target_bubble) {
+        const bool is_user = child->IsClassSet("chat-message");
+        const bool is_ai   = child->IsClassSet("ai-message");
+        if (!is_user && !is_ai) {
+            continue;
+        }
+        if (is_user && child == target_bubble) {
             found_target = true;
         }
         if (found_target) {
             to_remove.push_back(child);
-            backup_texts.push_back(GetBubbleText(child));
+            backup_items.push_back(EditBackupItem{
+                is_ai,
+                is_ai ? GetDirectText(child) : GetBubbleText(child)
+            });
         }
     }
 
-    if (!found_target || backup_texts.empty()) {
+    if (!found_target || backup_items.empty()) {
         return;
     }
 
     NotifyAiReset();
+    state.active_ai_element = nullptr;
+    state.active_ai_id = 0;
+    state.anchor_bubble = nullptr;
+    state.anchor_stick_active = false;
+    RemoveTurnSpacer(state);
+
     StopScrollAnimation(state);
     ClearCarriedMomentum(state);
     state.edit_saved_scroll_top = state.chat->GetScrollTop();
 
-    const Rml::String selected_text = backup_texts.front();
+    const Rml::String selected_text = backup_items.front().text;
     for (Rml::Element* element : to_remove) {
         state.chat->RemoveChild(element);
     }
 
-    state.edit_backup_texts = std::move(backup_texts);
+    state.edit_backup_items = std::move(backup_items);
     state.edit_active = true;
 
     struct EditEntryGuard {
@@ -1730,18 +1965,9 @@ void SendCurrentMessage(InputState& state) {
     }
 
     DismissKeyboard(state);
-
     ResetLastBubbleTap(state);
     ResetOverscrollImmediate(state);
     ClearCarriedMomentum(state);
-
-    if (state.edit_active) {
-        state.edit_active = false;
-        state.edit_backup_texts.clear();
-    }
-
-    ConfigureChatArea(state);
-    Rml::Element* appended_bubble = AppendChatBubble(state, message);
 
     state.input_sync_pending = false;
     {
@@ -1755,8 +1981,32 @@ void SendCurrentMessage(InputState& state) {
         state.input->SetValue("");
     }
 
+    // Intercept local slash commands (/key, /url, /model, /stop, etc.)
+    // before touching bubbles, turn anchor, or saved chat history.
+    if (!state.edit_active &&
+        g_ai_intercept_callback != nullptr &&
+        g_ai_intercept_callback(message.c_str())) {
+        ResetMultiline(state);
+        SetClass(state.bar, "has-text", false);
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+        return;
+    }
+
+    if (state.edit_active) {
+        state.edit_active = false;
+        state.edit_backup_items.clear();
+    }
+
+    state.anchor_bubble = nullptr;
+    state.anchor_stick_active = false;
+    RemoveTurnSpacer(state);
+
     ResetMultiline(state);
     SetClass(state.bar, "has-text", false);
+
+    ConfigureChatArea(state);
+    Rml::Element* appended_bubble = AppendChatBubble(state, message);
 
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
@@ -1775,8 +2025,16 @@ void SendCurrentMessage(InputState& state) {
         }
     }
 
+    if (appended_bubble != nullptr) {
+        state.anchor_bubble = appended_bubble;
+        state.anchor_stick_active = true;
+        SyncTurnSpacer(state);
+        StartSmoothScrollToAnchor(state);
+    } else {
+        StartSmoothScrollToBottom(state);
+    }
+
     NotifyHistoryChanged(state);
-    StartSmoothScrollToBottom(state);
 
     if (g_ai_send_callback != nullptr) {
         g_ai_send_callback(message.c_str());
@@ -2035,7 +2293,7 @@ void SvcLoadMessages(const char* const* messages, size_t count) {
 
     if (state.edit_active) {
         state.edit_active = false;
-        state.edit_backup_texts.clear();
+        state.edit_backup_items.clear();
     }
 
     ConfigureChatArea(state);
@@ -2105,7 +2363,11 @@ void SvcAppendAiMessage(const char* text) {
 
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
-    StartSmoothScrollToBottom(state);
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+    } else {
+        StartSmoothScrollToBottom(state);
+    }
 }
 
 bool IsChatNearBottom(const InputState& state) {
@@ -2136,6 +2398,10 @@ void SvcSetAiCallbacks(ChatAiSendFn on_send, ChatAiResetFn on_reset) {
     g_ai_reset_callback = on_reset;
 }
 
+void SvcSetAiCommandInterceptor(ChatAiInterceptFn on_command) {
+    g_ai_intercept_callback = on_command;
+}
+
 uint64_t SvcBeginAiMessage(const char* initial_text) {
     InputState& state = State();
     if (!state.document || !state.chat) {
@@ -2158,7 +2424,15 @@ uint64_t SvcBeginAiMessage(const char* initial_text) {
 
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
-    StartSmoothScrollToBottom(state);
+
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+        if (state.anchor_stick_active) {
+            StartSmoothScrollToAnchor(state);
+        }
+    } else {
+        StartSmoothScrollToBottom(state);
+    }
     return id;
 }
 
@@ -2169,7 +2443,13 @@ void SvcUpdateAiMessage(uint64_t id, const char* text) {
         return;
     }
 
-    const bool pin_bottom = IsChatNearBottom(state);
+    const bool pin_bottom = (state.anchor_bubble == nullptr) && IsChatNearBottom(state);
+    const bool ease_to_anchor =
+        state.anchor_bubble != nullptr &&
+        state.anchor_stick_active &&
+        state.anim_mode == ScrollAnimMode::EaseToTarget &&
+        state.anim_goal_is_anchor;
+
     const Rml::String next_text = (text != nullptr) ? Rml::String(text) : Rml::String();
 
     if (Rml::ElementText* text_el = GetTextElement(state.active_ai_element)) {
@@ -2180,9 +2460,25 @@ void SvcUpdateAiMessage(uint64_t id, const char* text) {
 
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
-    if (pin_bottom) {
+
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+        if (ease_to_anchor) {
+            state.anim_goal_scroll = std::clamp(
+                ComputeAnchorScrollTop(state), 0.0f, GetMaxChatScroll(state));
+        }
+    } else if (pin_bottom) {
         StartSmoothScrollToBottom(state);
     }
+}
+
+void SvcFinishAiMessage(uint64_t id) {
+    InputState& state = State();
+    if (id == 0 || id != state.active_ai_id) {
+        return;
+    }
+    state.active_ai_element = nullptr;
+    state.active_ai_id = 0;
 }
 
 void SvcRemoveAiMessage(uint64_t id) {
@@ -2196,9 +2492,19 @@ void SvcRemoveAiMessage(uint64_t id) {
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
 
-    state.chat->RemoveChild(block);
+    if (block->GetParentNode() == state.chat) {
+        state.chat->RemoveChild(block);
+    }
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
+
+    if (state.anchor_bubble != nullptr) {
+        SyncTurnSpacer(state);
+    }
+}
+
+void SvcNewChat() {
+    StartNewChatSession(State());
 }
 
 ChatService g_chat_service{
@@ -2214,9 +2520,12 @@ ChatService g_chat_service{
 ChatAiService g_chat_ai_service{
     1,
     &SvcSetAiCallbacks,
+    &SvcSetAiCommandInterceptor,
     &SvcBeginAiMessage,
     &SvcUpdateAiMessage,
-    &SvcRemoveAiMessage
+    &SvcFinishAiMessage,
+    &SvcRemoveAiMessage,
+    &SvcNewChat
 };
 
 // -----------------------------------------------------------------------------
@@ -2232,6 +2541,7 @@ public:
         g_new_session_callback  = nullptr;
         g_ai_send_callback      = nullptr;
         g_ai_reset_callback     = nullptr;
+        g_ai_intercept_callback = nullptr;
         m_handles.clear();
         m_service_provided = false;
         State() = InputState{};
@@ -2511,8 +2821,11 @@ public:
                 }
 
                 if (max_scroll > kGeometryEpsilon && std::fabs(dy) >= drag_threshold) {
-                    state.overscroll_armed     = false;
-                    state.is_scrolling         = true;
+                    state.overscroll_armed = false;
+                    state.is_scrolling     = true;
+                    if (state.touch_target == TouchTarget::ChatArea) {
+                        state.anchor_stick_active = false;
+                    }
                     CancelPendingLongPress(state);
                     ResetLastBubbleTap(state);
                     state.touch_start_y        = y;
@@ -2849,6 +3162,10 @@ public:
             SyncInsetsFromKeyboard(state);
             SyncViewportAndChatLayout(state, false);
             RelayoutAllChatBubbles(state);
+            if (state.anchor_bubble != nullptr && state.anchor_stick_active) {
+                const float max_scroll = GetMaxChatScroll(state);
+                state.chat->SetScrollTop(std::clamp(ComputeAnchorScrollTop(state), 0.0f, max_scroll));
+            }
         }
     }
 
@@ -2893,6 +3210,7 @@ public:
         g_new_session_callback  = nullptr;
         g_ai_send_callback      = nullptr;
         g_ai_reset_callback     = nullptr;
+        g_ai_intercept_callback = nullptr;
         State() = InputState{};
     }
 
