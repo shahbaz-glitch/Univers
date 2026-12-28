@@ -121,14 +121,14 @@
     #rename-input {
       flex: 1 1 0px;
       min-width: 0px;
-      height: 28dp;
+      height: 30dp;
       margin: 0px;
       padding: 0dp 4dp;
       border: 0px;
       background-color: transparent;
       color: #e9f9ff;
-      font-size: 14dp;
-      line-height: 28dp;
+      font-size: 4.60vw;
+      line-height: 30dp;
     }
 
     /* Long, razor-thin, neutral half-panel horizontal separator */
@@ -179,7 +179,7 @@
       align-items: center;
       width: 100%;
       box-sizing: border-box;
-      min-height: 44dp;
+      min-height: 46dp;
       padding: 8dp 10dp 8dp 12dp;
       margin-bottom: 8dp;
       border: 0dp;
@@ -202,8 +202,8 @@
       min-width: 0px;
       overflow: hidden;
       white-space: nowrap;
-      font-size: 14dp;
-      line-height: 20dp;
+      font-size: 4.60vw;
+      line-height: 1.35;
       color: #d8f1f8;
     }
 
@@ -285,6 +285,16 @@
       height: 40dp;
       overflow: hidden;
       visibility: hidden;
+    }
+
+    @media (orientation: landscape) {
+      #rename-input {
+        font-size: 4.60vh;
+      }
+
+      .history-title {
+        font-size: 4.60vh;
+      }
     }
   </style>
 </head>
