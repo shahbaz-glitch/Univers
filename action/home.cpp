@@ -42,6 +42,7 @@ struct KeyboardService {
 using ChatHistorySyncFn = void (*)(const char* const* messages, size_t count);
 using ChatNewSessionFn  = void (*)();
 
+// Legacy v1 contract preserved untouched for backward compatibility.
 struct ChatService {
     uint32_t version = 1;
     void (*set_history_callbacks)(ChatHistorySyncFn on_changed, ChatNewSessionFn on_new_chat) = nullptr;
@@ -52,30 +53,48 @@ struct ChatService {
     void (*append_ai_message)(const char* text) = nullptr;
 };
 
-using ChatAiSendFn      = void (*)(const char* message);
-using ChatAiResetFn     = void (*)();
-using ChatAiInterceptFn = bool (*)(const char* message);
+struct ChatMessageItem {
+    bool is_ai = false;
+    const char* text = nullptr;
+};
 
+using ChatHistoryV2SyncFn = void (*)(const ChatMessageItem* items, size_t count);
+
+// Role-aware history contract used by updated panel.cpp (provider name: "chat_history").
+struct ChatHistoryService {
+    uint32_t version = 1;
+    void (*set_callbacks)(ChatHistoryV2SyncFn on_changed, ChatNewSessionFn on_new_chat) = nullptr;
+    void (*load_messages)(const ChatMessageItem* items, size_t count) = nullptr;
+};
+
+using ChatAiSendFn          = void (*)(const char* message);
+using ChatAiResetFn         = void (*)();
+using ChatAiInterceptFn     = bool (*)(const char* message);
+using ChatAiHistoryLoadedFn = void (*)(const ChatMessageItem* items, size_t count);
+
+// Streaming AI & command contract used by action/ai.cpp (provider name: "chat_ai").
 struct ChatAiService {
     uint32_t version = 1;
     void (*set_callbacks)(ChatAiSendFn on_send, ChatAiResetFn on_reset) = nullptr;
     void (*set_command_interceptor)(ChatAiInterceptFn on_command) = nullptr;
+    void (*set_history_loaded_callback)(ChatAiHistoryLoadedFn on_loaded) = nullptr;
     uint64_t (*begin_ai_message)(const char* initial_text) = nullptr;
     void (*update_ai_message)(uint64_t id, const char* text) = nullptr;
-    void (*finish_ai_message)(uint64_t id) = nullptr;
+    void (*finish_ai_message)(uint64_t id, bool save_to_history) = nullptr;
     void (*remove_ai_message)(uint64_t id) = nullptr;
     void (*new_chat)() = nullptr;
 };
 
 namespace {
 
-constexpr char kBarId[]        = "input-bar";
-constexpr char kWingHitId[]    = "wing-hit";
-constexpr char kScrollId[]     = "input-scroll";
-constexpr char kInputId[]      = "message-input";
-constexpr char kSendButtonId[] = "send-button";
-constexpr char kChatId[]       = "chat-area";
-constexpr char kSpacerClass[]  = "ai-turn-spacer";
+constexpr char kBarId[]            = "input-bar";
+constexpr char kWingHitId[]        = "wing-hit";
+constexpr char kScrollId[]         = "input-scroll";
+constexpr char kInputId[]          = "message-input";
+constexpr char kSendButtonId[]     = "send-button";
+constexpr char kChatId[]           = "chat-area";
+constexpr char kSpacerClass[]      = "ai-turn-spacer";
+constexpr char kAiEphemeralClass[] = "ai-ephemeral";
 
 constexpr float kControlUnits    = 14.22f;
 constexpr float kBarBottomUnits  = 7.35f;
@@ -117,12 +136,15 @@ constexpr float kChainBoostFactor          = 0.85f;
 constexpr Uint64 kChainWindowMs            = 520;
 constexpr float kAutoScrollSnappiness      = 18.0f;
 
-ChatHistorySyncFn g_history_sync_callback = nullptr;
-ChatNewSessionFn  g_new_session_callback  = nullptr;
-ChatAiSendFn      g_ai_send_callback      = nullptr;
-ChatAiResetFn     g_ai_reset_callback     = nullptr;
-ChatAiInterceptFn g_ai_intercept_callback = nullptr;
-uint64_t          g_next_ai_message_id    = 1;
+ChatHistorySyncFn     g_history_sync_callback        = nullptr;
+ChatNewSessionFn      g_new_session_callback         = nullptr;
+ChatHistoryV2SyncFn   g_history_v2_sync_callback     = nullptr;
+ChatNewSessionFn      g_history_v2_new_chat_callback = nullptr;
+ChatAiSendFn          g_ai_send_callback             = nullptr;
+ChatAiResetFn         g_ai_reset_callback            = nullptr;
+ChatAiInterceptFn     g_ai_intercept_callback        = nullptr;
+ChatAiHistoryLoadedFn g_ai_history_loaded_callback   = nullptr;
+uint64_t              g_next_ai_message_id           = 1;
 
 enum class TouchTarget {
     None,
@@ -145,6 +167,12 @@ struct TouchSample {
 };
 
 struct EditBackupItem {
+    bool is_ai = false;
+    bool is_ephemeral = false;
+    Rml::String text;
+};
+
+struct OwnedHistoryItem {
     bool is_ai = false;
     Rml::String text;
 };
@@ -604,29 +632,75 @@ void ClearAllChatBubbles(InputState& state) {
     }
 }
 
-void NotifyHistoryChanged(const InputState& state) {
-    if (!g_history_sync_callback || !state.chat) {
-        return;
+std::vector<OwnedHistoryItem> CollectPersistentHistory(const InputState& state) {
+    std::vector<OwnedHistoryItem> out;
+    if (!state.chat) {
+        return out;
     }
 
-    std::vector<Rml::String> messages;
     const int child_count = state.chat->GetNumChildren(false);
-    messages.reserve(static_cast<size_t>(std::max(child_count, 0)));
+    out.reserve(static_cast<size_t>(std::max(child_count, 0)));
 
     for (int i = 0; i < child_count; ++i) {
         Rml::Element* child = state.chat->GetChild(i);
-        if (child && child->IsClassSet("chat-message")) {
-            messages.push_back(GetBubbleText(child));
+        if (!child || child == state.turn_spacer || child == state.active_ai_element) {
+            continue;
+        }
+        if (child->IsClassSet("chat-message")) {
+            Rml::String text = GetBubbleText(child);
+            if (!text.empty()) {
+                out.push_back(OwnedHistoryItem{false, std::move(text)});
+            }
+        } else if (child->IsClassSet("ai-message") && !child->IsClassSet(kAiEphemeralClass)) {
+            Rml::String text = GetDirectText(child);
+            if (!text.empty()) {
+                out.push_back(OwnedHistoryItem{true, std::move(text)});
+            }
         }
     }
+    return out;
+}
 
-    std::vector<const char*> ptrs;
-    ptrs.reserve(messages.size());
-    for (const Rml::String& msg : messages) {
-        ptrs.push_back(msg.c_str());
+void NotifyHistoryChanged(const InputState& state) {
+    if ((!g_history_v2_sync_callback && !g_history_sync_callback) || !state.chat) {
+        return;
     }
 
-    g_history_sync_callback(ptrs.empty() ? nullptr : ptrs.data(), ptrs.size());
+    const std::vector<OwnedHistoryItem> owned = CollectPersistentHistory(state);
+
+    if (g_history_v2_sync_callback != nullptr) {
+        std::vector<ChatMessageItem> items;
+        items.reserve(owned.size());
+        for (const OwnedHistoryItem& entry : owned) {
+            items.push_back(ChatMessageItem{entry.is_ai, entry.text.c_str()});
+        }
+        g_history_v2_sync_callback(items.empty() ? nullptr : items.data(), items.size());
+    }
+
+    if (g_history_sync_callback != nullptr) {
+        std::vector<const char*> ptrs;
+        ptrs.reserve(owned.size());
+        for (const OwnedHistoryItem& entry : owned) {
+            if (!entry.is_ai) {
+                ptrs.push_back(entry.text.c_str());
+            }
+        }
+        g_history_sync_callback(ptrs.empty() ? nullptr : ptrs.data(), ptrs.size());
+    }
+}
+
+void NotifyAiHistoryLoaded(const InputState& state) {
+    if (g_ai_history_loaded_callback == nullptr || !state.chat) {
+        return;
+    }
+
+    const std::vector<OwnedHistoryItem> owned = CollectPersistentHistory(state);
+    std::vector<ChatMessageItem> items;
+    items.reserve(owned.size());
+    for (const OwnedHistoryItem& entry : owned) {
+        items.push_back(ChatMessageItem{entry.is_ai, entry.text.c_str()});
+    }
+    g_ai_history_loaded_callback(items.empty() ? nullptr : items.data(), items.size());
 }
 
 // -----------------------------------------------------------------------------
@@ -808,6 +882,7 @@ void SyncTurnSpacer(InputState& state) {
         }
         spacer->SetClass(kSpacerClass, true);
         spacer->SetProperty("display", "block");
+        spacer->SetProperty("flex-shrink", "0");
         spacer->SetProperty("width", "100%");
         spacer->SetProperty("margin", "0px");
         spacer->SetProperty("padding", "0px");
@@ -901,6 +976,9 @@ void StartNewChatSession(InputState& state) {
     state.document->UpdateDocument();
     HideNativeScrollbars(state.chat);
 
+    if (g_history_v2_new_chat_callback != nullptr) {
+        g_history_v2_new_chat_callback();
+    }
     if (g_new_session_callback != nullptr) {
         g_new_session_callback();
     }
@@ -1826,7 +1904,11 @@ void CancelEdit(InputState& state, bool restore_scroll) {
     ConfigureChatArea(state);
     for (const EditBackupItem& item : backup) {
         if (item.is_ai) {
-            AppendAiResponseBlock(state, item.text);
+            if (Rml::Element* block = AppendAiResponseBlock(state, item.text)) {
+                if (item.is_ephemeral) {
+                    block->SetClass(kAiEphemeralClass, true);
+                }
+            }
         } else {
             AppendChatBubble(state, item.text);
         }
@@ -1842,6 +1924,8 @@ void CancelEdit(InputState& state, bool restore_scroll) {
             state.edit_saved_scroll_top, 0.0f, GetMaxChatScroll(state));
         state.chat->SetScrollTop(clamped_scroll);
     }
+
+    NotifyAiHistoryLoaded(state);
 }
 
 void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
@@ -1875,9 +1959,12 @@ void BeginEditMessage(InputState& state, Rml::Element* target_bubble) {
             found_target = true;
         }
         if (found_target) {
+            const bool is_ephemeral = is_ai &&
+                (child->IsClassSet(kAiEphemeralClass) || child == state.active_ai_element);
             to_remove.push_back(child);
             backup_items.push_back(EditBackupItem{
                 is_ai,
+                is_ephemeral,
                 is_ai ? GetDirectText(child) : GetBubbleText(child)
             });
         }
@@ -1981,29 +2068,37 @@ void SendCurrentMessage(InputState& state) {
         state.input->SetValue("");
     }
 
+    ResetMultiline(state);
+    SetClass(state.bar, "has-text", false);
+
     // Intercept local slash commands (/key, /url, /model, /stop, etc.)
     // before touching bubbles, turn anchor, or saved chat history.
     if (!state.edit_active &&
         g_ai_intercept_callback != nullptr &&
         g_ai_intercept_callback(message.c_str())) {
-        ResetMultiline(state);
-        SetClass(state.bar, "has-text", false);
         state.document->UpdateDocument();
         HideNativeScrollbars(state.chat);
         return;
     }
 
+    const bool was_editing = state.edit_active;
     if (state.edit_active) {
         state.edit_active = false;
         state.edit_backup_items.clear();
+        // Sync remaining prior turns to ai.cpp before sending the edited message.
+        NotifyAiHistoryLoaded(state);
+    }
+
+    if (!was_editing && state.active_ai_element != nullptr) {
+        // Ensure any unfinished stream is never saved as a completed reply.
+        state.active_ai_element->SetClass(kAiEphemeralClass, true);
+        state.active_ai_element = nullptr;
+        state.active_ai_id = 0;
     }
 
     state.anchor_bubble = nullptr;
     state.anchor_stick_active = false;
     RemoveTurnSpacer(state);
-
-    ResetMultiline(state);
-    SetClass(state.bar, "has-text", false);
 
     ConfigureChatArea(state);
     Rml::Element* appended_bubble = AppendChatBubble(state, message);
@@ -2271,15 +2366,10 @@ float ComputeFlingVelocity(const InputState& state, Uint64 release_perf) {
 }
 
 // -----------------------------------------------------------------------------
-// ChatService & ChatAiService API Implementations
+// ChatService, ChatHistoryService & ChatAiService Implementations
 // -----------------------------------------------------------------------------
 
-void SvcSetHistoryCallbacks(ChatHistorySyncFn on_changed, ChatNewSessionFn on_new_chat) {
-    g_history_sync_callback = on_changed;
-    g_new_session_callback  = on_new_chat;
-}
-
-void SvcLoadMessages(const char* const* messages, size_t count) {
+void LoadChatItems(const ChatMessageItem* items, size_t count) {
     InputState& state = State();
     if (!state.document || !state.chat) {
         return;
@@ -2302,21 +2392,62 @@ void SvcLoadMessages(const char* const* messages, size_t count) {
     ClearAllChatBubbles(state);
     NotifyAiReset();
 
-    if (messages != nullptr && count > 0) {
+    bool any_added = false;
+    if (items != nullptr && count > 0) {
         for (size_t i = 0; i < count; ++i) {
-            if (messages[i] != nullptr && messages[i][0] != '\0') {
-                AppendChatBubble(state, Rml::String(messages[i]));
+            if (items[i].text == nullptr || items[i].text[0] == '\0') {
+                continue;
+            }
+            if (items[i].is_ai) {
+                if (AppendAiResponseBlock(state, Rml::String(items[i].text)) != nullptr) {
+                    any_added = true;
+                }
+            } else {
+                if (AppendChatBubble(state, Rml::String(items[i].text)) != nullptr) {
+                    any_added = true;
+                }
             }
         }
+    }
+
+    if (any_added) {
         state.document->UpdateDocument();
         HideNativeScrollbars(state.chat);
         RelayoutAllChatBubbles(state);
         state.chat->SetScrollTop(GetMaxChatScroll(state));
+        NotifyAiHistoryLoaded(state);
     } else {
         state.chat->SetScrollTop(0.0f);
         state.document->UpdateDocument();
         HideNativeScrollbars(state.chat);
     }
+}
+
+void SvcSetHistoryCallbacks(ChatHistorySyncFn on_changed, ChatNewSessionFn on_new_chat) {
+    g_history_sync_callback = on_changed;
+    g_new_session_callback  = on_new_chat;
+}
+
+void SvcLoadMessages(const char* const* messages, size_t count) {
+    if (messages == nullptr || count == 0) {
+        LoadChatItems(nullptr, 0);
+        return;
+    }
+    std::vector<ChatMessageItem> items;
+    items.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        items.push_back(ChatMessageItem{false, messages[i]});
+    }
+    LoadChatItems(items.data(), items.size());
+}
+
+void SvcSetHistoryV2Callbacks(ChatHistoryV2SyncFn on_changed, ChatNewSessionFn on_new_chat) {
+    g_history_v2_sync_callback     = on_changed;
+    g_history_v2_new_chat_callback = on_new_chat;
+}
+
+void SvcLoadMessagesV2(const ChatMessageItem* items, size_t count) {
+    LoadChatItems(items, count);
 }
 
 void SvcCancelTouch() {
@@ -2402,10 +2533,20 @@ void SvcSetAiCommandInterceptor(ChatAiInterceptFn on_command) {
     g_ai_intercept_callback = on_command;
 }
 
+void SvcSetAiHistoryLoadedCallback(ChatAiHistoryLoadedFn on_loaded) {
+    g_ai_history_loaded_callback = on_loaded;
+}
+
 uint64_t SvcBeginAiMessage(const char* initial_text) {
     InputState& state = State();
     if (!state.document || !state.chat) {
         return 0;
+    }
+
+    if (state.active_ai_element != nullptr) {
+        state.active_ai_element->SetClass(kAiEphemeralClass, true);
+        state.active_ai_element = nullptr;
+        state.active_ai_id = 0;
     }
 
     ConfigureChatArea(state);
@@ -2472,13 +2613,22 @@ void SvcUpdateAiMessage(uint64_t id, const char* text) {
     }
 }
 
-void SvcFinishAiMessage(uint64_t id) {
+void SvcFinishAiMessage(uint64_t id, bool save_to_history) {
     InputState& state = State();
     if (id == 0 || id != state.active_ai_id) {
         return;
     }
+
+    Rml::Element* block = state.active_ai_element;
     state.active_ai_element = nullptr;
     state.active_ai_id = 0;
+
+    if (block != nullptr) {
+        block->SetClass(kAiEphemeralClass, !save_to_history);
+        if (save_to_history) {
+            NotifyHistoryChanged(state);
+        }
+    }
 }
 
 void SvcRemoveAiMessage(uint64_t id) {
@@ -2517,10 +2667,17 @@ ChatService g_chat_service{
     &SvcAppendAiMessage
 };
 
+ChatHistoryService g_chat_history_service{
+    1,
+    &SvcSetHistoryV2Callbacks,
+    &SvcLoadMessagesV2
+};
+
 ChatAiService g_chat_ai_service{
     1,
     &SvcSetAiCallbacks,
     &SvcSetAiCommandInterceptor,
+    &SvcSetAiHistoryLoadedCallback,
     &SvcBeginAiMessage,
     &SvcUpdateAiMessage,
     &SvcFinishAiMessage,
@@ -2537,11 +2694,14 @@ public:
     const char* name() const override { return "obsidian_wing_chat"; }
 
     void onInit() override {
-        g_history_sync_callback = nullptr;
-        g_new_session_callback  = nullptr;
-        g_ai_send_callback      = nullptr;
-        g_ai_reset_callback     = nullptr;
-        g_ai_intercept_callback = nullptr;
+        g_history_sync_callback        = nullptr;
+        g_new_session_callback         = nullptr;
+        g_history_v2_sync_callback     = nullptr;
+        g_history_v2_new_chat_callback = nullptr;
+        g_ai_send_callback             = nullptr;
+        g_ai_reset_callback            = nullptr;
+        g_ai_intercept_callback        = nullptr;
+        g_ai_history_loaded_callback   = nullptr;
         m_handles.clear();
         m_service_provided = false;
         State() = InputState{};
@@ -2552,6 +2712,7 @@ public:
 
         AttachRmlListeners();
         api::provide("chat", &g_chat_service);
+        api::provide("chat_history", &g_chat_history_service);
         api::provide("chat_ai", &g_chat_ai_service);
         m_service_provided = true;
     }
@@ -3194,6 +3355,7 @@ public:
     void onShutdown() override {
         if (m_service_provided) {
             api::removeService("chat_ai");
+            api::removeService("chat_history");
             api::removeService("chat");
             m_service_provided = false;
         }
@@ -3206,11 +3368,14 @@ public:
         }
         m_handles.clear();
 
-        g_history_sync_callback = nullptr;
-        g_new_session_callback  = nullptr;
-        g_ai_send_callback      = nullptr;
-        g_ai_reset_callback     = nullptr;
-        g_ai_intercept_callback = nullptr;
+        g_history_sync_callback        = nullptr;
+        g_new_session_callback         = nullptr;
+        g_history_v2_sync_callback     = nullptr;
+        g_history_v2_new_chat_callback = nullptr;
+        g_ai_send_callback             = nullptr;
+        g_ai_reset_callback            = nullptr;
+        g_ai_intercept_callback        = nullptr;
+        g_ai_history_loaded_callback   = nullptr;
         State() = InputState{};
     }
 
