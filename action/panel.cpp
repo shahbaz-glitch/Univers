@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -55,6 +56,45 @@ struct ChatService {
     void (*append_ai_message)(const char* text) = nullptr;
 };
 
+struct ChatMessageItem {
+    bool is_ai = false;
+    const char* text = nullptr;
+};
+
+using ChatHistoryV2SyncFn = void (*)(
+    const ChatMessageItem* items,
+    size_t count,
+    size_t loaded_start_index);
+
+using ChatLoadOlderFn = void (*)(size_t before_index, size_t max_turns);
+
+// Provided by action/home.cpp (provider name: "chat_history").
+struct ChatHistoryService {
+    uint32_t version = 1;
+    void (*set_callbacks)(
+        ChatHistoryV2SyncFn on_changed,
+        ChatNewSessionFn on_new_chat,
+        ChatLoadOlderFn on_load_older) = nullptr;
+    size_t (*load_messages)(
+        const ChatMessageItem* items,
+        size_t count,
+        size_t total_count) = nullptr;
+    size_t (*prepend_messages)(
+        const ChatMessageItem* items,
+        size_t count,
+        size_t end_index) = nullptr;
+};
+
+// Provided by this module for action/ai.cpp (provider name: "chat_panel").
+struct ChatPanelService {
+    uint32_t version = 1;
+    uint64_t (*get_active_session_id)() = nullptr;
+    size_t (*get_session_message_count)(uint64_t session_id) = nullptr;
+    bool (*needs_ai_title)(uint64_t session_id) = nullptr;
+    void (*set_ai_title)(uint64_t session_id, const char* title) = nullptr;
+    void (*apply_fallback_title)(uint64_t session_id) = nullptr;
+};
+
 struct SelectionService {
     uint32_t version = 1;
     bool (*is_active)() = nullptr;
@@ -74,6 +114,7 @@ constexpr const char* kRenameBarId     = "rename-bar";
 constexpr const char* kRenameInputId   = "rename-input";
 constexpr const char* kRenameConfirmId = "rename-confirm";
 constexpr const char* kRenameCancelId  = "rename-cancel";
+constexpr const char* kDefaultTitle    = "New chat";
 
 // Inline SVG markup for perfectly circular status dots
 constexpr const char* kActiveDotSvg =
@@ -89,10 +130,27 @@ constexpr const char* kInactiveDotSvg =
     "stroke=\"#4e9cb3\" stroke-width=\"2.2\" />"
     "</svg>";
 
-constexpr char kStorageMagic[4]       = {'U', 'L', 'T', 'H'};
-constexpr uint32_t kStorageVersion    = 1;
-constexpr const char* kStorageFileName = "chat_history_v1.dat";
-constexpr const char* kStorageTempName = "chat_history_v1.dat.tmp";
+// Legacy v1 single-file storage (read-only migration source)
+constexpr char kLegacyMagic[4]           = {'U', 'L', 'T', 'H'};
+constexpr uint32_t kLegacyStorageVersion = 1;
+constexpr const char* kLegacyFileName    = "chat_history_v1.dat";
+constexpr const char* kLegacyBackupName  = "chat_history_v1.dat.bak";
+
+// v2 split storage: lightweight index + one file per chat session
+constexpr char kIndexMagic[4]          = {'U', 'L', 'T', 'I'};
+constexpr char kSessionMagic[4]        = {'U', 'L', 'T', 'S'};
+constexpr uint32_t kStorageVersionV2   = 2;
+constexpr const char* kIndexFileName   = "chat_index_v2.dat";
+constexpr const char* kIndexTempName   = "chat_index_v2.dat.tmp";
+
+constexpr uint8_t kFlagCustomTitle = 1u << 0;
+constexpr uint8_t kFlagAiTitleSet  = 1u << 1;
+
+// Corrupt-file read sanity caps (NO auto-delete or truncation is ever applied on save)
+constexpr uint32_t kMaxReadSessions     = 5000u;
+constexpr uint32_t kMaxReadMessages     = 50000u;
+constexpr uint32_t kMaxReadTitleBytes   = 4096u;
+constexpr uint32_t kMaxReadMessageBytes = 4u * 1024u * 1024u;
 
 // Normalized screen coordinates (0.0f .. 1.0f)
 constexpr float kSwipeDistanceX      = 0.09f;  // 9% screen width -> instant slide
@@ -153,11 +211,17 @@ struct TouchSample {
     float y = 0.0f;
 };
 
-struct ChatSession {
+struct StoredMessage {
+    bool is_ai = false;
+    std::string text;
+};
+
+struct SessionMeta {
     uint64_t id = 0;
     std::string title;
     bool custom_title = false;
-    std::vector<std::string> messages;
+    bool ai_title_set = false;
+    uint32_t message_count = 0;
 };
 
 struct RowBinding {
@@ -193,13 +257,15 @@ struct PanelState {
     bool commit_rename_pending = false;
     bool finish_close_pending = false;
 
-    // Persistent chat history store
+    // Lightweight session index (all sessions) + active session messages only (low RAM)
     uint64_t next_session_id = 1;
     uint64_t active_session_id = 0;
+    uint64_t active_messages_session_id = 0;
     uint64_t action_session_id = 0;
     uint64_t rename_session_id = 0;
     bool rename_active = false;
-    std::vector<ChatSession> sessions;
+    std::vector<SessionMeta> sessions;
+    std::vector<StoredMessage> active_messages;
     std::vector<RowBinding> row_bindings;
 
     // Touch & gesture state
@@ -291,6 +357,11 @@ ChatService* GetChatService() {
     return (chat != nullptr && chat->version == 1) ? chat : nullptr;
 }
 
+ChatHistoryService* GetChatHistoryService() {
+    auto* hist = api::get<ChatHistoryService>("chat_history");
+    return (hist != nullptr && hist->version == 1) ? hist : nullptr;
+}
+
 bool IsSelectionActive() {
     auto* sel = api::get<SelectionService>("selection");
     return (sel != nullptr && sel->version == 1 && sel->is_active != nullptr)
@@ -304,10 +375,38 @@ void CancelChatTouch() {
     }
 }
 
-void LoadChatMessages(const char* const* messages, size_t count) {
-    if (ChatService* chat = GetChatService(); chat != nullptr && chat->load_messages != nullptr) {
-        chat->load_messages(messages, count);
+void DispatchLoadToChat(const std::vector<StoredMessage>& messages) {
+    if (ChatHistoryService* hist = GetChatHistoryService();
+        hist != nullptr && hist->load_messages != nullptr) {
+        std::vector<ChatMessageItem> items;
+        items.reserve(messages.size());
+        for (const StoredMessage& msg : messages) {
+            items.push_back(ChatMessageItem{msg.is_ai, msg.text.c_str()});
+        }
+        hist->load_messages(
+            items.empty() ? nullptr : items.data(),
+            items.size(),
+            items.size());
+        return;
     }
+
+    // Fallback for older home.cpp without "chat_history"
+    if (ChatService* chat = GetChatService(); chat != nullptr && chat->load_messages != nullptr) {
+        std::vector<const char*> ptrs;
+        ptrs.reserve(messages.size());
+        for (const StoredMessage& msg : messages) {
+            if (!msg.is_ai) {
+                ptrs.push_back(msg.text.c_str());
+            }
+        }
+        chat->load_messages(ptrs.empty() ? nullptr : ptrs.data(), ptrs.size());
+    }
+}
+
+void ClearActiveMessagesCache() {
+    g_state.active_messages_session_id = 0;
+    g_state.active_messages.clear();
+    g_state.active_messages.shrink_to_fit();
 }
 
 // -----------------------------------------------------------------------------
@@ -373,9 +472,10 @@ void RebuildHistoryList(bool reset_scroll_to_top = false);
 void HideRowActions();
 void CancelRename(bool dismiss_keyboard);
 bool RequestClose();
+SessionMeta* FindSessionById(uint64_t id);
 
 // -----------------------------------------------------------------------------
-// Helpers
+// Helpers & Title Sanitization
 // -----------------------------------------------------------------------------
 
 float GetDpRatio() {
@@ -436,13 +536,14 @@ std::string TrimWhitespace(std::string_view input) {
     return std::string(input.substr(start, end - start));
 }
 
-// Builds a clean single-line UTF-8 safe title from the first message.
-std::string MakeAutoTitle(std::string_view message) {
+// Collapses whitespace to a single line, optionally strips wrapping quotes/markdown,
+// and trims safely at a UTF-8 codepoint boundary.
+std::string CleanSingleLineTitle(std::string_view raw, size_t max_codepoints, bool strip_wrappers) {
     std::string cleaned;
-    cleaned.reserve(std::min<size_t>(message.size(), 96));
+    cleaned.reserve(std::min<size_t>(raw.size(), 128));
 
     bool prev_space = true;
-    for (const char ch : message) {
+    for (const char ch : raw) {
         if (ch == '\r' || ch == '\n') {
             if (!cleaned.empty()) {
                 break;
@@ -461,21 +562,36 @@ std::string MakeAutoTitle(std::string_view message) {
         }
     }
 
-    while (!cleaned.empty() && cleaned.back() == ' ') {
-        cleaned.pop_back();
-    }
-    if (cleaned.empty()) {
-        return "Chat";
+    auto is_wrapper = [](char c) {
+        return c == '"' || c == '\'' || c == '`' || c == '*' || c == ' ';
+    };
+
+    if (strip_wrappers) {
+        size_t start = 0;
+        while (start < cleaned.size() && (is_wrapper(cleaned[start]) || cleaned[start] == '#')) {
+            ++start;
+        }
+        size_t end = cleaned.size();
+        while (end > start && is_wrapper(cleaned[end - 1])) {
+            --end;
+        }
+        cleaned = cleaned.substr(start, end - start);
+    } else {
+        while (!cleaned.empty() && cleaned.back() == ' ') {
+            cleaned.pop_back();
+        }
     }
 
-    constexpr size_t kMaxCodepoints = 30;
+    if (cleaned.empty()) {
+        return {};
+    }
+
     size_t codepoints = 0;
     size_t cut_index = cleaned.size();
-
     for (size_t i = 0; i < cleaned.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(cleaned[i]);
         if ((byte & 0xC0u) != 0x80u) {
-            if (codepoints == kMaxCodepoints) {
+            if (codepoints == max_codepoints) {
                 cut_index = i;
                 break;
             }
@@ -492,6 +608,31 @@ std::string MakeAutoTitle(std::string_view message) {
     }
 
     return cleaned;
+}
+
+std::string MakeFallbackTitleFromMessages(const std::vector<StoredMessage>& messages) {
+    for (const StoredMessage& msg : messages) {
+        if (!msg.is_ai && !msg.text.empty()) {
+            std::string title = CleanSingleLineTitle(msg.text, 30, false);
+            if (!title.empty()) {
+                return title;
+            }
+        }
+    }
+    for (const StoredMessage& msg : messages) {
+        if (!msg.text.empty()) {
+            std::string title = CleanSingleLineTitle(msg.text, 30, false);
+            if (!title.empty()) {
+                return title;
+            }
+        }
+    }
+    return kDefaultTitle;
+}
+
+uint32_t ClampToU32(size_t value) {
+    constexpr size_t kMax = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    return static_cast<uint32_t>(std::min(value, kMax));
 }
 
 bool IsPointInsideElement(Rml::Element* element, float x, float y, float pad) {
@@ -667,7 +808,7 @@ void StartHistoryMomentum(
 }
 
 // -----------------------------------------------------------------------------
-// Permanent Storage (SDL_GetPrefPath — Android Internal Storage)
+// Split Permanent Storage (v2 Index + Per-Chat Files + v1 Auto-Migration)
 // -----------------------------------------------------------------------------
 
 std::string GetStorageDirectory() {
@@ -678,6 +819,14 @@ std::string GetStorageDirectory() {
     std::string dir(pref);
     SDL_free(pref);
     return dir;
+}
+
+std::string GetSessionFilePath(const std::string& dir, uint64_t session_id, bool temp) {
+    std::string path = dir + "chat_session_" + std::to_string(session_id) + ".dat";
+    if (temp) {
+        path += ".tmp";
+    }
+    return path;
 }
 
 bool WriteExact(SDL_IOStream* stream, const void* data, size_t bytes) {
@@ -694,72 +843,339 @@ bool ReadExact(SDL_IOStream* stream, void* data, size_t bytes) {
     return SDL_ReadIO(stream, data, bytes) == bytes;
 }
 
-bool WriteHistoryFile(const std::string& path) {
+bool CommitTempFile(const std::string& temp_path, const std::string& final_path) {
+    if (std::rename(temp_path.c_str(), final_path.c_str()) == 0) {
+        return true;
+    }
+    std::remove(final_path.c_str());
+    if (std::rename(temp_path.c_str(), final_path.c_str()) == 0) {
+        return true;
+    }
+    std::remove(temp_path.c_str());
+    return false;
+}
+
+bool WriteIndexFile(const std::string& path) {
     SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "wb");
     if (stream == nullptr) {
         return false;
     }
 
-    const uint32_t version       = kStorageVersion;
+    const uint32_t version       = kStorageVersionV2;
     const uint64_t next_id       = g_state.next_session_id;
-    const uint32_t session_count = static_cast<uint32_t>(g_state.sessions.size());
+    const uint32_t session_count = ClampToU32(g_state.sessions.size());
 
     bool ok =
-        WriteExact(stream, kStorageMagic, sizeof(kStorageMagic)) &&
+        WriteExact(stream, kIndexMagic, sizeof(kIndexMagic)) &&
         WriteExact(stream, &version, sizeof(version)) &&
         WriteExact(stream, &next_id, sizeof(next_id)) &&
         WriteExact(stream, &session_count, sizeof(session_count));
 
-    for (const ChatSession& session : g_state.sessions) {
-        if (!ok) {
-            break;
+    for (uint32_t i = 0; ok && i < session_count; ++i) {
+        const SessionMeta& meta = g_state.sessions[i];
+        uint8_t flags = 0u;
+        if (meta.custom_title) {
+            flags |= kFlagCustomTitle;
         }
-        const uint64_t id        = session.id;
-        const uint8_t custom     = session.custom_title ? 1u : 0u;
-        const uint32_t title_len = static_cast<uint32_t>(session.title.size());
-        const uint32_t msg_count = static_cast<uint32_t>(session.messages.size());
+        if (meta.ai_title_set) {
+            flags |= kFlagAiTitleSet;
+        }
+        const uint32_t title_len = ClampToU32(meta.title.size());
 
-        ok = WriteExact(stream, &id, sizeof(id)) &&
-             WriteExact(stream, &custom, sizeof(custom)) &&
+        ok = WriteExact(stream, &meta.id, sizeof(meta.id)) &&
+             WriteExact(stream, &flags, sizeof(flags)) &&
+             WriteExact(stream, &meta.message_count, sizeof(meta.message_count)) &&
              WriteExact(stream, &title_len, sizeof(title_len)) &&
-             WriteExact(stream, session.title.data(), title_len) &&
-             WriteExact(stream, &msg_count, sizeof(msg_count));
-
-        for (const std::string& msg : session.messages) {
-            if (!ok) {
-                break;
-            }
-            const uint32_t msg_len = static_cast<uint32_t>(msg.size());
-            ok = WriteExact(stream, &msg_len, sizeof(msg_len)) &&
-                 WriteExact(stream, msg.data(), msg_len);
-        }
+             WriteExact(stream, meta.title.data(), title_len);
     }
 
     const bool closed = SDL_CloseIO(stream);
     return ok && closed;
 }
 
-void SaveHistoryToDisk() {
+bool SaveIndexToDisk() {
+    const std::string dir = GetStorageDirectory();
+    if (dir.empty()) {
+        return false;
+    }
+
+    const std::string final_path = dir + kIndexFileName;
+    const std::string temp_path  = dir + kIndexTempName;
+
+    if (WriteIndexFile(temp_path)) {
+        if (CommitTempFile(temp_path, final_path)) {
+            return true;
+        }
+    }
+    return WriteIndexFile(final_path);
+}
+
+bool WriteSessionFile(
+    const std::string& path,
+    uint64_t session_id,
+    const std::vector<StoredMessage>& messages) {
+    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "wb");
+    if (stream == nullptr) {
+        return false;
+    }
+
+    const uint32_t version   = kStorageVersionV2;
+    const uint32_t msg_count = ClampToU32(messages.size());
+
+    bool ok =
+        WriteExact(stream, kSessionMagic, sizeof(kSessionMagic)) &&
+        WriteExact(stream, &version, sizeof(version)) &&
+        WriteExact(stream, &session_id, sizeof(session_id)) &&
+        WriteExact(stream, &msg_count, sizeof(msg_count));
+
+    for (uint32_t i = 0; ok && i < msg_count; ++i) {
+        const StoredMessage& msg = messages[i];
+        const uint8_t is_ai      = msg.is_ai ? 1u : 0u;
+        const uint32_t text_len  = ClampToU32(msg.text.size());
+
+        ok = WriteExact(stream, &is_ai, sizeof(is_ai)) &&
+             WriteExact(stream, &text_len, sizeof(text_len)) &&
+             WriteExact(stream, msg.text.data(), text_len);
+    }
+
+    const bool closed = SDL_CloseIO(stream);
+    return ok && closed;
+}
+
+bool SaveSessionMessagesToDisk(uint64_t session_id, const std::vector<StoredMessage>& messages) {
+    if (session_id == 0) {
+        return false;
+    }
+    const std::string dir = GetStorageDirectory();
+    if (dir.empty()) {
+        return false;
+    }
+
+    const std::string final_path = GetSessionFilePath(dir, session_id, false);
+    const std::string temp_path  = GetSessionFilePath(dir, session_id, true);
+
+    if (WriteSessionFile(temp_path, session_id, messages)) {
+        if (CommitTempFile(temp_path, final_path)) {
+            return true;
+        }
+    }
+    return WriteSessionFile(final_path, session_id, messages);
+}
+
+bool LoadSessionMessagesFromDisk(uint64_t session_id, std::vector<StoredMessage>& out) {
+    out.clear();
+    if (session_id == 0) {
+        return false;
+    }
+    const std::string dir = GetStorageDirectory();
+    if (dir.empty()) {
+        return false;
+    }
+
+    const std::string path = GetSessionFilePath(dir, session_id, false);
+    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "rb");
+    if (stream == nullptr) {
+        SDL_ClearError();
+        return false;
+    }
+
+    char magic[4]{};
+    uint32_t version = 0;
+    uint64_t file_session_id = 0;
+    uint32_t msg_count = 0;
+
+    bool ok =
+        ReadExact(stream, magic, sizeof(magic)) &&
+        std::memcmp(magic, kSessionMagic, sizeof(kSessionMagic)) == 0 &&
+        ReadExact(stream, &version, sizeof(version)) &&
+        version == kStorageVersionV2 &&
+        ReadExact(stream, &file_session_id, sizeof(file_session_id)) &&
+        file_session_id == session_id &&
+        ReadExact(stream, &msg_count, sizeof(msg_count)) &&
+        msg_count <= kMaxReadMessages;
+
+    std::vector<StoredMessage> loaded;
+    if (ok) {
+        loaded.reserve(msg_count);
+    }
+
+    for (uint32_t i = 0; ok && i < msg_count; ++i) {
+        uint8_t is_ai = 0;
+        uint32_t text_len = 0;
+        ok = ReadExact(stream, &is_ai, sizeof(is_ai)) &&
+             ReadExact(stream, &text_len, sizeof(text_len)) &&
+             text_len <= kMaxReadMessageBytes;
+        if (!ok) {
+            break;
+        }
+
+        std::string text(text_len, '\0');
+        if (!ReadExact(stream, text.data(), text_len)) {
+            ok = false;
+            break;
+        }
+
+        if (!text.empty()) {
+            loaded.push_back(StoredMessage{is_ai != 0u, std::move(text)});
+        }
+    }
+
+    SDL_CloseIO(stream);
+    if (!ok) {
+        return false;
+    }
+
+    out = std::move(loaded);
+    return true;
+}
+
+void DeleteSessionFileFromDisk(uint64_t session_id) {
+    if (session_id == 0) {
+        return;
+    }
     const std::string dir = GetStorageDirectory();
     if (dir.empty()) {
         return;
     }
-
-    const std::string final_path = dir + kStorageFileName;
-    const std::string temp_path  = dir + kStorageTempName;
-
-    if (WriteHistoryFile(temp_path)) {
-        if (std::rename(temp_path.c_str(), final_path.c_str()) != 0) {
-            std::remove(final_path.c_str());
-            if (std::rename(temp_path.c_str(), final_path.c_str()) != 0) {
-                std::remove(temp_path.c_str());
-                WriteHistoryFile(final_path);
-            }
-        }
-    }
+    std::remove(GetSessionFilePath(dir, session_id, false).c_str());
+    std::remove(GetSessionFilePath(dir, session_id, true).c_str());
 }
 
-void LoadHistoryFromDisk() {
+void EnsureActiveMessagesLoaded(uint64_t session_id) {
+    if (session_id == 0) {
+        ClearActiveMessagesCache();
+        return;
+    }
+    if (g_state.active_messages_session_id == session_id) {
+        return;
+    }
+
+    std::vector<StoredMessage> loaded;
+    if (LoadSessionMessagesFromDisk(session_id, loaded)) {
+        g_state.active_messages = std::move(loaded);
+    } else {
+        g_state.active_messages.clear();
+    }
+    g_state.active_messages_session_id = session_id;
+}
+
+bool TryMigrateLegacyV1(const std::string& dir) {
+    const std::string legacy_path = dir + kLegacyFileName;
+    SDL_IOStream* stream = SDL_IOFromFile(legacy_path.c_str(), "rb");
+    if (stream == nullptr) {
+        SDL_ClearError();
+        return false;
+    }
+
+    char magic[4]{};
+    uint32_t version = 0;
+    uint64_t next_id = 1;
+    uint32_t session_count = 0;
+
+    bool ok =
+        ReadExact(stream, magic, sizeof(magic)) &&
+        std::memcmp(magic, kLegacyMagic, sizeof(kLegacyMagic)) == 0 &&
+        ReadExact(stream, &version, sizeof(version)) &&
+        version == kLegacyStorageVersion &&
+        ReadExact(stream, &next_id, sizeof(next_id)) &&
+        ReadExact(stream, &session_count, sizeof(session_count)) &&
+        session_count <= kMaxReadSessions;
+
+    std::vector<SessionMeta> metas;
+    std::vector<std::vector<StoredMessage>> payloads;
+    if (ok) {
+        metas.reserve(session_count);
+        payloads.reserve(session_count);
+    }
+
+    uint64_t max_seen_id = 0;
+
+    for (uint32_t i = 0; ok && i < session_count; ++i) {
+        uint64_t id = 0;
+        uint8_t custom = 0;
+        uint32_t title_len = 0;
+        uint32_t msg_count = 0;
+
+        ok = ReadExact(stream, &id, sizeof(id)) &&
+             ReadExact(stream, &custom, sizeof(custom)) &&
+             ReadExact(stream, &title_len, sizeof(title_len)) &&
+             title_len <= kMaxReadTitleBytes;
+        if (!ok) {
+            break;
+        }
+
+        std::string title(title_len, '\0');
+        ok = ReadExact(stream, title.data(), title_len) &&
+             ReadExact(stream, &msg_count, sizeof(msg_count)) &&
+             msg_count <= kMaxReadMessages;
+        if (!ok) {
+            break;
+        }
+
+        std::vector<StoredMessage> msgs;
+        msgs.reserve(msg_count);
+        for (uint32_t m = 0; m < msg_count; ++m) {
+            uint32_t msg_len = 0;
+            if (!ReadExact(stream, &msg_len, sizeof(msg_len)) ||
+                msg_len > kMaxReadMessageBytes) {
+                ok = false;
+                break;
+            }
+            std::string text(msg_len, '\0');
+            if (!ReadExact(stream, text.data(), msg_len)) {
+                ok = false;
+                break;
+            }
+            if (!text.empty()) {
+                msgs.push_back(StoredMessage{false, std::move(text)});
+            }
+        }
+
+        if (ok && id != 0) {
+            if (title.empty()) {
+                title = MakeFallbackTitleFromMessages(msgs);
+            }
+            SessionMeta meta{};
+            meta.id = id;
+            meta.title = std::move(title);
+            meta.custom_title = (custom != 0u);
+            // Preserve existing legacy titles rather than overwriting with "New chat"
+            meta.ai_title_set = true;
+            meta.message_count = ClampToU32(msgs.size());
+
+            max_seen_id = std::max(max_seen_id, id);
+            metas.push_back(std::move(meta));
+            payloads.push_back(std::move(msgs));
+        }
+    }
+
+    SDL_CloseIO(stream);
+    if (!ok) {
+        return false;
+    }
+
+    bool all_saved = true;
+    for (size_t i = 0; i < metas.size(); ++i) {
+        if (!SaveSessionMessagesToDisk(metas[i].id, payloads[i])) {
+            all_saved = false;
+        }
+    }
+
+    g_state.sessions = std::move(metas);
+    g_state.next_session_id = std::max<uint64_t>(std::max(next_id, max_seen_id + 1), 1);
+    g_state.active_session_id = 0;
+    ClearActiveMessagesCache();
+    g_state.list_dirty = true;
+
+    if (all_saved && SaveIndexToDisk()) {
+        const std::string backup_path = dir + kLegacyBackupName;
+        std::remove(backup_path.c_str());
+        std::rename(legacy_path.c_str(), backup_path.c_str());
+    }
+    return true;
+}
+
+void LoadHistoryIndexFromDisk() {
     if (g_state.storage_loaded) {
         return;
     }
@@ -770,10 +1186,11 @@ void LoadHistoryFromDisk() {
         return;
     }
 
-    const std::string path = dir + kStorageFileName;
-    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "rb");
+    const std::string index_path = dir + kIndexFileName;
+    SDL_IOStream* stream = SDL_IOFromFile(index_path.c_str(), "rb");
     if (stream == nullptr) {
         SDL_ClearError();
+        TryMigrateLegacyV1(dir);
         return;
     }
 
@@ -784,14 +1201,14 @@ void LoadHistoryFromDisk() {
 
     bool ok =
         ReadExact(stream, magic, sizeof(magic)) &&
-        std::memcmp(magic, kStorageMagic, sizeof(kStorageMagic)) == 0 &&
+        std::memcmp(magic, kIndexMagic, sizeof(kIndexMagic)) == 0 &&
         ReadExact(stream, &version, sizeof(version)) &&
-        version == kStorageVersion &&
+        version == kStorageVersionV2 &&
         ReadExact(stream, &next_id, sizeof(next_id)) &&
         ReadExact(stream, &session_count, sizeof(session_count)) &&
-        session_count <= 2000u;
+        session_count <= kMaxReadSessions;
 
-    std::vector<ChatSession> loaded;
+    std::vector<SessionMeta> loaded;
     if (ok) {
         loaded.reserve(session_count);
     }
@@ -799,50 +1216,33 @@ void LoadHistoryFromDisk() {
     uint64_t max_seen_id = 0;
 
     for (uint32_t i = 0; ok && i < session_count; ++i) {
-        ChatSession session{};
-        uint8_t custom = 0;
+        SessionMeta meta{};
+        uint8_t flags = 0;
         uint32_t title_len = 0;
-        uint32_t msg_count = 0;
 
-        ok = ReadExact(stream, &session.id, sizeof(session.id)) &&
-             ReadExact(stream, &custom, sizeof(custom)) &&
+        ok = ReadExact(stream, &meta.id, sizeof(meta.id)) &&
+             ReadExact(stream, &flags, sizeof(flags)) &&
+             ReadExact(stream, &meta.message_count, sizeof(meta.message_count)) &&
              ReadExact(stream, &title_len, sizeof(title_len)) &&
-             title_len <= 4096u;
+             title_len <= kMaxReadTitleBytes;
         if (!ok) {
             break;
         }
 
-        session.custom_title = (custom != 0u);
-        session.title.resize(title_len);
-        ok = ReadExact(stream, session.title.data(), title_len) &&
-             ReadExact(stream, &msg_count, sizeof(msg_count)) &&
-             msg_count <= 10000u;
+        meta.custom_title = (flags & kFlagCustomTitle) != 0u;
+        meta.ai_title_set = (flags & kFlagAiTitleSet) != 0u;
+        meta.title.resize(title_len);
+        ok = ReadExact(stream, meta.title.data(), title_len);
         if (!ok) {
             break;
         }
 
-        session.messages.reserve(msg_count);
-        for (uint32_t m = 0; m < msg_count; ++m) {
-            uint32_t msg_len = 0;
-            if (!ReadExact(stream, &msg_len, sizeof(msg_len)) ||
-                msg_len > 2u * 1024u * 1024u) {
-                ok = false;
-                break;
+        if (meta.id != 0) {
+            if (meta.title.empty()) {
+                meta.title = kDefaultTitle;
             }
-            std::string msg(msg_len, '\0');
-            if (!ReadExact(stream, msg.data(), msg_len)) {
-                ok = false;
-                break;
-            }
-            session.messages.push_back(std::move(msg));
-        }
-
-        if (ok && session.id != 0) {
-            if (session.title.empty() && !session.messages.empty()) {
-                session.title = MakeAutoTitle(session.messages.front());
-            }
-            max_seen_id = std::max(max_seen_id, session.id);
-            loaded.push_back(std::move(session));
+            max_seen_id = std::max(max_seen_id, meta.id);
+            loaded.push_back(std::move(meta));
         }
     }
 
@@ -850,10 +1250,31 @@ void LoadHistoryFromDisk() {
 
     if (ok) {
         g_state.sessions = std::move(loaded);
-        g_state.next_session_id = std::max(next_id, max_seen_id + 1);
+        g_state.next_session_id = std::max<uint64_t>(std::max(next_id, max_seen_id + 1), 1);
         g_state.active_session_id = 0;
+        ClearActiveMessagesCache();
         g_state.list_dirty = true;
     }
+}
+
+uint64_t AllocateSessionId() {
+    uint64_t id = g_state.next_session_id++;
+    if (id == 0) {
+        id = g_state.next_session_id++;
+    }
+    while (FindSessionById(id) != nullptr || id == 0) {
+        id = ++g_state.next_session_id;
+        if (id == 0) {
+            id = ++g_state.next_session_id;
+        }
+    }
+    if (g_state.next_session_id <= id) {
+        g_state.next_session_id = id + 1;
+        if (g_state.next_session_id == 0) {
+            g_state.next_session_id = 1;
+        }
+    }
+    return id;
 }
 
 // -----------------------------------------------------------------------------
@@ -972,11 +1393,11 @@ bool BindPanelFromContext() {
 // Session Management & History DOM Rendering
 // -----------------------------------------------------------------------------
 
-ChatSession* FindSessionById(uint64_t id) {
+SessionMeta* FindSessionById(uint64_t id) {
     if (id == 0) {
         return nullptr;
     }
-    for (ChatSession& session : g_state.sessions) {
+    for (SessionMeta& session : g_state.sessions) {
         if (session.id == id) {
             return &session;
         }
@@ -1076,7 +1497,7 @@ void OpenRowActions(uint64_t session_id) {
 }
 
 void BeginRename(uint64_t session_id) {
-    ChatSession* session = FindSessionById(session_id);
+    SessionMeta* session = FindSessionById(session_id);
     if (session == nullptr ||
         g_state.panel_doc == nullptr ||
         g_state.rename_bar == nullptr ||
@@ -1138,10 +1559,11 @@ void CommitRename() {
         TrimWhitespace(std::string_view(raw_value.c_str(), raw_value.size()));
 
     if (!new_title.empty()) {
-        if (ChatSession* session = FindSessionById(target_id)) {
+        if (SessionMeta* session = FindSessionById(target_id)) {
             session->title = new_title;
             session->custom_title = true;
-            SaveHistoryToDisk();
+            session->ai_title_set = true;
+            SaveIndexToDisk();
             g_state.list_dirty = true;
         }
     }
@@ -1163,18 +1585,22 @@ void DeleteSession(uint64_t session_id) {
     const size_t before = g_state.sessions.size();
     std::erase_if(
         g_state.sessions,
-        [session_id](const ChatSession& s) { return s.id == session_id; });
+        [session_id](const SessionMeta& s) { return s.id == session_id; });
 
     if (g_state.sessions.size() == before) {
         return;
     }
 
+    DeleteSessionFileFromDisk(session_id);
+
     if (g_state.active_session_id == session_id) {
         g_state.active_session_id = 0;
-        LoadChatMessages(nullptr, 0);
+        ClearActiveMessagesCache();
+        const std::vector<StoredMessage> empty;
+        DispatchLoadToChat(empty);
     }
 
-    SaveHistoryToDisk();
+    SaveIndexToDisk();
     g_state.list_dirty = true;
     RebuildHistoryList(false);
 }
@@ -1196,24 +1622,31 @@ void OpenSession(uint64_t session_id) {
         CancelRename(true);
     }
 
+    bool index_changed = false;
     if (found_index > 0) {
-        ChatSession promoted = std::move(g_state.sessions[found_index]);
+        SessionMeta promoted = std::move(g_state.sessions[found_index]);
         g_state.sessions.erase(
             g_state.sessions.begin() + static_cast<std::ptrdiff_t>(found_index));
         g_state.sessions.insert(g_state.sessions.begin(), std::move(promoted));
-        SaveHistoryToDisk();
+        index_changed = true;
     }
 
-    const ChatSession& active_session = g_state.sessions.front();
-    g_state.active_session_id = active_session.id;
+    SessionMeta& active_meta = g_state.sessions.front();
+    g_state.active_session_id = active_meta.id;
 
-    std::vector<const char*> ptrs;
-    ptrs.reserve(active_session.messages.size());
-    for (const std::string& msg : active_session.messages) {
-        ptrs.push_back(msg.c_str());
+    // Load only this chat into RAM; previous chat's messages are automatically released.
+    EnsureActiveMessagesLoaded(active_meta.id);
+
+    const uint32_t actual_count = ClampToU32(g_state.active_messages.size());
+    if (active_meta.message_count != actual_count) {
+        active_meta.message_count = actual_count;
+        index_changed = true;
+    }
+    if (index_changed) {
+        SaveIndexToDisk();
     }
 
-    LoadChatMessages(ptrs.empty() ? nullptr : ptrs.data(), ptrs.size());
+    DispatchLoadToChat(g_state.active_messages);
 
     RebuildHistoryList(true);
     RequestClose();
@@ -1243,7 +1676,7 @@ void RebuildHistoryList(bool reset_scroll_to_top) {
 
     Rml::Element* actions_target_row = nullptr;
 
-    for (const ChatSession& session : g_state.sessions) {
+    for (const SessionMeta& session : g_state.sessions) {
         Rml::ElementPtr row = g_state.panel_doc->CreateElement("div");
         if (row == nullptr) {
             continue;
@@ -1310,27 +1743,29 @@ void RebuildHistoryList(bool reset_scroll_to_top) {
 }
 
 // -----------------------------------------------------------------------------
-// Callbacks Invoked by home.cpp via Optional "chat" Service
+// Callbacks Invoked by home.cpp via "chat_history" Service
 // -----------------------------------------------------------------------------
 
-void OnChatMessagesChanged(const char* const* messages, size_t count) {
+void OnChatMessagesChangedV2(
+    const ChatMessageItem* items,
+    size_t count,
+    size_t loaded_start_index) {
     if (!g_state.initialized) {
         return;
     }
-    LoadHistoryFromDisk();
+    LoadHistoryIndexFromDisk();
 
-    if (messages == nullptr || count == 0) {
-        return;
-    }
-
-    std::vector<std::string> copied;
-    copied.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        if (messages[i] != nullptr && messages[i][0] != '\0') {
-            copied.emplace_back(messages[i]);
+    std::vector<StoredMessage> copied;
+    if (items != nullptr && count > 0) {
+        copied.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].text != nullptr && items[i].text[0] != '\0') {
+                copied.push_back(StoredMessage{items[i].is_ai, std::string(items[i].text)});
+            }
         }
     }
-    if (copied.empty()) {
+
+    if (loaded_start_index == 0 && copied.empty()) {
         return;
     }
 
@@ -1344,32 +1779,52 @@ void OnChatMessagesChanged(const char* const* messages, size_t count) {
         }
     }
 
+    uint64_t target_id = 0;
+
     if (existing_index < g_state.sessions.size()) {
-        ChatSession session = std::move(g_state.sessions[existing_index]);
+        SessionMeta meta = std::move(g_state.sessions[existing_index]);
         g_state.sessions.erase(
             g_state.sessions.begin() + static_cast<std::ptrdiff_t>(existing_index));
 
-        session.messages = std::move(copied);
-        if (!session.custom_title) {
-            session.title = MakeAutoTitle(session.messages.front());
-        }
-        g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
-    } else {
-        ChatSession session{};
-        session.id = g_state.next_session_id++;
-        session.title = MakeAutoTitle(copied.front());
-        session.custom_title = false;
-        session.messages = std::move(copied);
+        target_id = meta.id;
+        EnsureActiveMessagesLoaded(target_id);
 
-        g_state.active_session_id = session.id;
-        g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
+        // Preserve all unloaded older messages [0 .. loaded_start_index - 1] untouched.
+        const size_t keep_prefix = std::min(loaded_start_index, g_state.active_messages.size());
+        g_state.active_messages.resize(keep_prefix);
+        g_state.active_messages.reserve(keep_prefix + copied.size());
+        for (StoredMessage& msg : copied) {
+            g_state.active_messages.push_back(std::move(msg));
+        }
+
+        meta.message_count = ClampToU32(g_state.active_messages.size());
+        g_state.sessions.insert(g_state.sessions.begin(), std::move(meta));
+    } else {
+        if (copied.empty()) {
+            return;
+        }
+        SessionMeta meta{};
+        meta.id = AllocateSessionId();
+        meta.title = kDefaultTitle;
+        meta.custom_title = false;
+        meta.ai_title_set = false;
+        meta.message_count = ClampToU32(copied.size());
+
+        target_id = meta.id;
+        g_state.active_session_id = target_id;
+        g_state.active_messages_session_id = target_id;
+        g_state.active_messages = std::move(copied);
+        g_state.sessions.insert(g_state.sessions.begin(), std::move(meta));
     }
 
-    SaveHistoryToDisk();
+    // Write only this chat's file + lightweight index (other chats remain untouched).
+    SaveSessionMessagesToDisk(target_id, g_state.active_messages);
+    SaveIndexToDisk();
+
     g_state.list_dirty = true;
     g_state.scroll_reset_pending = true;
 
-    if (g_state.phase == PanelPhase::Open) {
+    if (g_state.phase == PanelPhase::Open && !g_state.rename_active) {
         RebuildHistoryList(true);
     }
 }
@@ -1378,26 +1833,176 @@ void OnNewChatRequested() {
     if (!g_state.initialized) {
         return;
     }
-    LoadHistoryFromDisk();
+    LoadHistoryIndexFromDisk();
 
     g_state.active_session_id = 0;
+    ClearActiveMessagesCache();
     g_state.list_dirty = true;
 
-    if (g_state.phase == PanelPhase::Open) {
+    if (g_state.phase == PanelPhase::Open && !g_state.rename_active) {
         RebuildHistoryList(false);
     }
+}
+
+void OnLoadOlderRequested(size_t before_index, size_t max_turns) {
+    if (!g_state.initialized || g_state.active_session_id == 0 ||
+        before_index == 0 || max_turns == 0) {
+        return;
+    }
+
+    ChatHistoryService* hist = GetChatHistoryService();
+    if (hist == nullptr || hist->prepend_messages == nullptr) {
+        return;
+    }
+
+    EnsureActiveMessagesLoaded(g_state.active_session_id);
+    if (g_state.active_messages.empty()) {
+        return;
+    }
+
+    const size_t end = std::min(before_index, g_state.active_messages.size());
+    if (end == 0) {
+        return;
+    }
+
+    // Collect up to max_turns complete user+AI turns backwards from end.
+    size_t cursor = end;
+    size_t turns = 0;
+    while (cursor > 0 && turns < max_turns) {
+        size_t turn_begin = cursor - 1;
+        if (g_state.active_messages[turn_begin].is_ai) {
+            while (turn_begin > 0 && g_state.active_messages[turn_begin - 1].is_ai) {
+                --turn_begin;
+            }
+            if (turn_begin > 0 && !g_state.active_messages[turn_begin - 1].is_ai) {
+                --turn_begin;
+            }
+        }
+        cursor = turn_begin;
+        ++turns;
+    }
+
+    std::vector<ChatMessageItem> slice;
+    slice.reserve(end - cursor);
+    for (size_t i = cursor; i < end; ++i) {
+        const StoredMessage& msg = g_state.active_messages[i];
+        slice.push_back(ChatMessageItem{msg.is_ai, msg.text.c_str()});
+    }
+
+    hist->prepend_messages(slice.data(), slice.size(), end);
 }
 
 void EnsureHistoryCallbacksBound() {
     if (g_state.callbacks_bound) {
         return;
     }
-    if (ChatService* chat = GetChatService();
-        chat != nullptr && chat->set_history_callbacks != nullptr) {
-        chat->set_history_callbacks(&OnChatMessagesChanged, &OnNewChatRequested);
+    if (ChatHistoryService* hist = GetChatHistoryService();
+        hist != nullptr && hist->set_callbacks != nullptr) {
+        hist->set_callbacks(&OnChatMessagesChangedV2, &OnNewChatRequested, &OnLoadOlderRequested);
         g_state.callbacks_bound = true;
     }
 }
+
+// -----------------------------------------------------------------------------
+// ChatPanelService API Implementation (Exposed via api::provide("chat_panel"))
+// -----------------------------------------------------------------------------
+
+uint64_t SvcGetActiveSessionId() {
+    return g_state.active_session_id;
+}
+
+size_t SvcGetSessionMessageCount(uint64_t session_id) {
+    if (!g_state.initialized || session_id == 0) {
+        return 0;
+    }
+    LoadHistoryIndexFromDisk();
+    if (g_state.active_messages_session_id == session_id) {
+        return g_state.active_messages.size();
+    }
+    if (const SessionMeta* meta = FindSessionById(session_id)) {
+        return static_cast<size_t>(meta->message_count);
+    }
+    return 0;
+}
+
+bool SvcNeedsAiTitle(uint64_t session_id) {
+    if (!g_state.initialized || session_id == 0) {
+        return false;
+    }
+    LoadHistoryIndexFromDisk();
+    const SessionMeta* meta = FindSessionById(session_id);
+    return meta != nullptr && !meta->custom_title && !meta->ai_title_set;
+}
+
+void SvcSetAiTitle(uint64_t session_id, const char* title) {
+    if (!g_state.initialized || session_id == 0 || title == nullptr || title[0] == '\0') {
+        return;
+    }
+    LoadHistoryIndexFromDisk();
+
+    SessionMeta* meta = FindSessionById(session_id);
+    if (meta == nullptr || meta->custom_title) {
+        return;
+    }
+
+    const std::string cleaned = CleanSingleLineTitle(std::string_view(title), 36, true);
+    if (cleaned.empty()) {
+        return;
+    }
+
+    meta->title = cleaned;
+    meta->ai_title_set = true;
+    SaveIndexToDisk();
+    g_state.list_dirty = true;
+
+    if (g_state.phase == PanelPhase::Open && !g_state.rename_active) {
+        RebuildHistoryList(false);
+    }
+}
+
+void SvcApplyFallbackTitle(uint64_t session_id) {
+    if (!g_state.initialized || session_id == 0) {
+        return;
+    }
+    LoadHistoryIndexFromDisk();
+
+    SessionMeta* meta = FindSessionById(session_id);
+    if (meta == nullptr || meta->custom_title || meta->ai_title_set) {
+        return;
+    }
+
+    std::string fallback;
+    if (g_state.active_messages_session_id == session_id) {
+        fallback = MakeFallbackTitleFromMessages(g_state.active_messages);
+    } else {
+        std::vector<StoredMessage> temp;
+        if (LoadSessionMessagesFromDisk(session_id, temp)) {
+            fallback = MakeFallbackTitleFromMessages(temp);
+        }
+    }
+
+    if (fallback.empty() || fallback == kDefaultTitle) {
+        return;
+    }
+
+    meta->title = std::move(fallback);
+    meta->ai_title_set = true;
+    SaveIndexToDisk();
+    g_state.list_dirty = true;
+
+    if (g_state.phase == PanelPhase::Open && !g_state.rename_active) {
+        RebuildHistoryList(false);
+    }
+}
+
+ChatPanelService g_panel_service{
+    1,
+    &SvcGetActiveSessionId,
+    &SvcGetSessionMessageCount,
+    &SvcNeedsAiTitle,
+    &SvcSetAiTitle,
+    &SvcApplyFallbackTitle
+};
 
 // -----------------------------------------------------------------------------
 // Panel Open / Close Lifecycle
@@ -1449,7 +2054,7 @@ bool RequestOpen() {
     }
 
     SyncExternalHide();
-    LoadHistoryFromDisk();
+    LoadHistoryIndexFromDisk();
 
     // Re-open smoothly if user swiped right while the panel was still closing.
     if (g_state.phase == PanelPhase::Closing) {
@@ -1597,11 +2202,15 @@ public:
 
     void onInit() override {
         m_handles.clear();
+        m_service_provided = false;
         g_state = PanelState{};
         g_state.initialized = true;
 
-        LoadHistoryFromDisk();
+        LoadHistoryIndexFromDisk();
         EnsureHistoryCallbacksBound();
+
+        api::provide("chat_panel", &g_panel_service);
+        m_service_provided = true;
 
         if (!BindPanelFromContext()) {
             return;
@@ -1678,21 +2287,21 @@ public:
 
                 const Uint64 now_ms   = SDL_GetTicks();
                 const Uint64 now_perf = SDL_GetPerformanceCounter();
-                g_state.tracked_finger       = key;
-                g_state.tracking             = true;
-                g_state.triggered            = false;
-                g_state.is_scrolling_history = false;
-                g_state.touch_moved          = false;
-                g_state.caught_momentum      = false;
-                g_state.smoothed_drag_y      = 0.0f;
-                g_state.have_smoothed_drag_y = false;
-                g_state.lp_pending           = false;
-                g_state.lp_triggered         = false;
-                g_state.lp_session_id        = 0;
-                g_state.start_x              = event.tfinger.x;
-                g_state.start_y              = event.tfinger.y;
-                g_state.start_ms             = now_ms;
-                g_state.last_motion_perf     = now_perf;
+                g_state.tracked_finger        = key;
+                g_state.tracking              = true;
+                g_state.triggered             = false;
+                g_state.is_scrolling_history  = false;
+                g_state.touch_moved           = false;
+                g_state.caught_momentum       = false;
+                g_state.smoothed_drag_y       = 0.0f;
+                g_state.have_smoothed_drag_y  = false;
+                g_state.lp_pending            = false;
+                g_state.lp_triggered          = false;
+                g_state.lp_session_id         = 0;
+                g_state.start_x               = event.tfinger.x;
+                g_state.start_y               = event.tfinger.y;
+                g_state.start_ms              = now_ms;
+                g_state.last_motion_perf      = now_perf;
                 g_state.velocity_sample_count = 0;
 
                 // Hidden / animating-out: observe passively so home.cpp & selection.cpp work normally.
@@ -2039,12 +2648,13 @@ public:
     }
 
     void onUpdate(float fallback_dt) override {
+        EnsureHistoryCallbacksBound();
+        LoadHistoryIndexFromDisk();
+
         if (g_state.panel_doc == nullptr) {
             return;
         }
 
-        EnsureHistoryCallbacksBound();
-        LoadHistoryFromDisk();
         SyncExternalHide();
 
         if (g_state.commit_rename_pending) {
@@ -2174,11 +2784,20 @@ public:
 
     void onShutdown() override {
         if (g_state.callbacks_bound) {
-            if (ChatService* chat = GetChatService();
-                chat != nullptr && chat->set_history_callbacks != nullptr) {
-                chat->set_history_callbacks(nullptr, nullptr);
+            if (ChatHistoryService* hist = GetChatHistoryService();
+                hist != nullptr && hist->set_callbacks != nullptr) {
+                hist->set_callbacks(nullptr, nullptr, nullptr);
             }
             g_state.callbacks_bound = false;
+        }
+
+        if (m_service_provided) {
+            api::removeService("chat_panel");
+            m_service_provided = false;
+        }
+
+        if (KeyboardService* kb = GetKeyboardService()) {
+            kb->pause_insets_poll = false;
         }
 
         for (api::Handle h : m_handles) {
@@ -2221,6 +2840,7 @@ private:
     }
 
     std::vector<api::Handle> m_handles;
+    bool m_service_provided = false;
 };
 
 } // namespace
