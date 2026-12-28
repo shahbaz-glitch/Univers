@@ -16,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -123,6 +124,7 @@ struct ActiveStream {
     std::string user_prompt;
     std::string sse_buffer;
     std::string raw_fallback_buffer;
+    std::string last_sse_error;
     std::string pending_utf8;
     std::string full_reply;
 
@@ -339,7 +341,7 @@ void AppendUtf8Safe(std::string& pending, std::string& dest, std::string_view in
     }
 
     const size_t n = src.size();
-    size_t scan_limit = std::min<size_t>(n, 3);
+    const size_t scan_limit = std::min<size_t>(n, 3);
     size_t cut = n;
     for (size_t back = 1; back <= scan_limit; ++back) {
         const auto b = static_cast<unsigned char>(src[n - back]);
@@ -393,6 +395,32 @@ std::string TruncateUtf8(std::string_view s, size_t max_bytes) {
         --cut;
     }
     return std::string(s.substr(0, cut));
+}
+
+std::string FlattenSnippet(std::string_view raw, size_t max_bytes) {
+    if (raw.empty()) {
+        return {};
+    }
+    const std::string clipped = TruncateUtf8(raw, max_bytes);
+    std::string flat;
+    flat.reserve(clipped.size());
+    bool prev_space = false;
+    for (char c : clipped) {
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+            if (!flat.empty() && !prev_space) {
+                flat.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push_back(c);
+            prev_space = false;
+        }
+    }
+    std::string result(TrimView(flat));
+    if (raw.size() > max_bytes && !result.empty()) {
+        result += "...";
+    }
+    return result;
 }
 
 std::string MaskApiKey(std::string_view key) {
@@ -1042,19 +1070,53 @@ void MaybeStartAiTitleRequest(
 }
 
 // -----------------------------------------------------------------------------
-// Friendly Error Formatting
+// Friendly Error Formatting (With Exact HTTP Code & Raw Server Detail)
 // -----------------------------------------------------------------------------
 
-std::string FormatErrorMessage(const net::Response& res, std::string_view fallback_body) {
-    std::string api_err;
-    if (!res.body.empty()) {
-        ExtractJsonString(res.body, {"error", "message"}, api_err);
+std::string ExtractErrorDetail(std::string_view src) {
+    if (src.empty()) {
+        return {};
     }
-    if (api_err.empty() && !fallback_body.empty()) {
-        ExtractJsonString(fallback_body, {"error", "message"}, api_err);
+    std::string detail;
+    if (ExtractJsonString(src, {"error", "message"}, detail) && !detail.empty()) {
+        return detail;
     }
-    if (api_err.size() > 180) {
-        api_err = TruncateUtf8(api_err, 180) + "...";
+    if (ExtractJsonString(src, {"0", "error", "message"}, detail) && !detail.empty()) {
+        return detail;
+    }
+    if (ExtractJsonString(src, {"message"}, detail) && !detail.empty()) {
+        return detail;
+    }
+    return {};
+}
+
+std::string FormatErrorMessage(
+    const net::Response& res,
+    std::string_view fallback_body,
+    std::string_view sse_error) {
+    std::string detail;
+    if (!sse_error.empty()) {
+        detail = std::string(sse_error);
+    }
+    if (detail.empty()) {
+        detail = ExtractErrorDetail(res.body);
+    }
+    if (detail.empty()) {
+        detail = ExtractErrorDetail(fallback_body);
+    }
+
+    if (detail.empty()) {
+        const std::string_view raw_src =
+            !res.body.empty() ? std::string_view(res.body) : fallback_body;
+        if (!raw_src.empty()) {
+            detail = FlattenSnippet(raw_src, 220);
+        } else if (!res.error.empty()) {
+            detail = FlattenSnippet(res.error, 160);
+        } else {
+            detail = "empty response body";
+        }
+    } else if (detail.size() > 220) {
+        detail = FlattenSnippet(detail, 220);
     }
 
     std::string msg;
@@ -1071,13 +1133,14 @@ std::string FormatErrorMessage(const net::Response& res, std::string_view fallba
     } else if (res.status < 0) {
         msg = "Server se connect nahi ho paya. Internet ya /url check karo.";
     } else {
-        msg = "Error aaya (HTTP " + std::to_string(res.status) + ").";
+        msg = "Server se error aaya.";
     }
 
-    if (!api_err.empty()) {
-        msg += "\n(" + api_err + ")";
-    } else if (res.status < 0 && !res.error.empty()) {
-        msg += "\n(" + TruncateUtf8(res.error, 120) + ")";
+    if (res.status > 0) {
+        msg += " [HTTP " + std::to_string(res.status) + "]";
+    }
+    if (!detail.empty()) {
+        msg += "\n(" + detail + ")";
     }
     return msg;
 }
@@ -1188,6 +1251,14 @@ void ProcessSseLine(ActiveStream& st, std::string_view line) {
     if (ExtractJsonString(line, {"choices", "0", "delta", "content"}, delta) && !delta.empty()) {
         AppendUtf8Safe(st.pending_utf8, st.full_reply, delta);
         st.phase = StreamPhase::Streaming;
+        return;
+    }
+
+    if (st.last_sse_error.empty()) {
+        std::string sse_err = ExtractErrorDetail(line);
+        if (!sse_err.empty()) {
+            st.last_sse_error = std::move(sse_err);
+        }
     }
 }
 
@@ -1622,14 +1693,15 @@ void OnAiSend(const char* raw_message) {
             }
         }
 
-        // Detect HTTP 200 responses that actually wrap an API error object.
+        // Detect HTTP 200 responses that actually wrap an API error object or SSE error.
         std::string wrapped_error;
         if (res.ok() && cur.full_reply.empty()) {
-            const std::string_view candidate =
-                !res.body.empty() ? std::string_view(res.body)
-                                  : std::string_view(cur.raw_fallback_buffer);
-            if (!candidate.empty()) {
-                ExtractJsonString(candidate, {"error", "message"}, wrapped_error);
+            wrapped_error = cur.last_sse_error;
+            if (wrapped_error.empty()) {
+                wrapped_error = ExtractErrorDetail(res.body);
+            }
+            if (wrapped_error.empty()) {
+                wrapped_error = ExtractErrorDetail(cur.raw_fallback_buffer);
             }
         }
 
@@ -1647,9 +1719,11 @@ void OnAiSend(const char* raw_message) {
         const uint64_t sid = cur.session_id;
         const bool had_partial = !TrimView(cur.full_reply).empty();
         const std::string fallback_body = cur.raw_fallback_buffer;
+        const std::string sse_error = cur.last_sse_error;
         const std::string err_text = !wrapped_error.empty()
-            ? ("Error: " + TruncateUtf8(wrapped_error, 200))
-            : FormatErrorMessage(res, fallback_body);
+            ? ("Error [HTTP " + std::to_string(res.status) + "]:\n(" +
+               FlattenSnippet(wrapped_error, 220) + ")")
+            : FormatErrorMessage(res, fallback_body, sse_error);
 
         if (!g_state.history.empty() && !g_state.history.back().is_ai) {
             g_state.history.pop_back();
