@@ -6,283 +6,292 @@
 #include "net.h"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_system.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-// Exact POD contract matching action/home.cpp ("chat_ai" service)
-using ChatAiSendFn  = void (*)(const char* message);
-using ChatAiResetFn = void (*)();
+// -----------------------------------------------------------------------------
+// Shared Service Contracts (Exact POD Layouts — Zero Hard Linkage)
+// -----------------------------------------------------------------------------
 
+struct ChatMessageItem {
+    bool is_ai = false;
+    const char* text = nullptr;
+};
+
+using ChatAiSendFn          = void (*)(const char* message);
+using ChatAiResetFn         = void (*)();
+using ChatAiInterceptFn     = bool (*)(const char* message);
+using ChatAiHistoryLoadedFn = void (*)(
+    const ChatMessageItem* items,
+    size_t count,
+    size_t start_index,
+    size_t total_count);
+
+// Provided by action/home.cpp (provider name: "chat_ai").
 struct ChatAiService {
     uint32_t version = 1;
     void (*set_callbacks)(ChatAiSendFn on_send, ChatAiResetFn on_reset) = nullptr;
+    void (*set_command_interceptor)(ChatAiInterceptFn on_command) = nullptr;
+    void (*set_history_loaded_callback)(ChatAiHistoryLoadedFn on_loaded) = nullptr;
     uint64_t (*begin_ai_message)(const char* initial_text) = nullptr;
     void (*update_ai_message)(uint64_t id, const char* text) = nullptr;
+    void (*finish_ai_message)(uint64_t id, bool save_to_history) = nullptr;
     void (*remove_ai_message)(uint64_t id) = nullptr;
+    void (*append_notice)(const char* text) = nullptr;
+    void (*new_chat)() = nullptr;
+};
+
+// Provided by action/panel.cpp (provider name: "chat_panel").
+struct ChatPanelService {
+    uint32_t version = 1;
+    uint64_t (*get_active_session_id)() = nullptr;
+    size_t (*get_session_message_count)(uint64_t session_id) = nullptr;
+    bool (*needs_ai_title)(uint64_t session_id) = nullptr;
+    void (*set_ai_title)(uint64_t session_id, const char* title) = nullptr;
+    void (*apply_fallback_title)(uint64_t session_id) = nullptr;
 };
 
 namespace {
 
-constexpr const char* kChatAiServiceName = "chat_ai";
-constexpr const char* kConfigFileName    = "ai_config.txt";
+constexpr char kConfigMagic[4]      = {'U', 'L', 'T', 'C'};
+constexpr uint32_t kConfigVersion   = 1;
+constexpr const char* kConfigFile   = "ai_config_v1.dat";
+constexpr const char* kConfigTemp   = "ai_config_v1.dat.tmp";
 
 constexpr const char* kDefaultUrl =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 constexpr const char* kDefaultModel = "gemini-2.5-flash";
+constexpr const char* kDefaultSystemPrompt =
+    "You are Ultron, a helpful, direct, and concise assistant.";
 
-constexpr size_t kMaxHistoryMessages = 20;          // 10 user + 10 assistant turns
-constexpr size_t kMaxNonSseBuffer    = 2u * 1024u * 1024u;
-constexpr int kMaxJsonDepth          = 64;
-constexpr int kConnectTimeoutMs      = 15000;
-constexpr int kStreamReadTimeoutMs   = 60000;
+constexpr uint32_t kDefaultContextLimit = 24;
+constexpr uint32_t kMinContextLimit     = 2;
+constexpr uint32_t kMaxContextLimit     = 200;
+constexpr size_t kMinContextChars       = 16000;
+constexpr size_t kCharsPerMessageScale  = 700;
+constexpr size_t kRamHistoryFloor       = 256;
 
-struct ChatMessage {
-    std::string role;
-    std::string content;
+// Message count reminders: first at 1000, then every +500 (1500, 2000, 2500...)
+constexpr size_t kFirstReminderMilestone = 1000;
+constexpr size_t kReminderStep           = 500;
+
+// Adaptive UI flush & typing pacing (~30 Hz for smooth 60/90/120 FPS rendering)
+constexpr double kUiFlushIntervalSec = 0.033;
+constexpr size_t kMinCharsPerFlush   = 4;
+constexpr size_t kMaxCharsPerFlush   = 320;
+constexpr int kTitleReadTimeoutMs    = 20000;
+constexpr int kChatConnectTimeoutMs  = 15000;
+
+enum class StreamPhase {
+    Idle,
+    Waiting,
+    Streaming
 };
 
 struct AiConfig {
-    std::string url   = kDefaultUrl;
-    std::string key;
+    std::string url = kDefaultUrl;
+    std::string api_key;
     std::string model = kDefaultModel;
-    std::string system_prompt;
+    std::string system_prompt = kDefaultSystemPrompt;
+    uint32_t max_context_messages = kDefaultContextLimit;
+};
+
+struct HistoryEntry {
+    bool is_ai = false;
+    std::string text;
+};
+
+struct ActiveStream {
+    StreamPhase phase = StreamPhase::Idle;
+    uint64_t gen = 0;
+    net::RequestId req_id = 0;
+    uint64_t ui_msg_id = 0;
+    uint64_t session_id = 0;
+
+    std::string user_prompt;
+    std::string sse_buffer;
+    std::string raw_fallback_buffer;
+    std::string pending_utf8;
+    std::string full_reply;
+
+    size_t displayed_bytes = 0;
+    double flush_accum_sec = 0.0;
+    bool saw_sse_data = false;
+    bool stream_done = false;
+    bool pending_save_and_title = false;
+};
+
+struct PendingTitleReq {
+    net::RequestId req_id = 0;
+    uint64_t session_id = 0;
 };
 
 struct AiState {
+    bool initialized = false;
+    bool config_loaded = false;
+    bool callbacks_bound = false;
+
     AiConfig config;
-    std::vector<ChatMessage> history;
+    std::vector<HistoryEntry> history;
 
-    net::RequestId active_req_id = 0;
-    uint64_t active_ui_id        = 0;
-    uint64_t generation          = 1;
+    uint64_t chat_gen = 1;
+    ActiveStream stream;
+    std::vector<PendingTitleReq> title_reqs;
 
-    std::string sse_buffer;
-    std::string non_sse_buffer;
-    std::string reply_buffer;
-    bool saw_sse = false;
+    uint64_t last_opened_session_id = 0;
+    size_t next_reminder_milestone = kFirstReminderMilestone;
+    Uint64 last_frame_perf = 0;
 };
 
-AiState& State() {
-    static AiState st;
-    return st;
-}
+AiState g_state;
 
-ChatAiService* GetChatAi() {
-    auto* svc = api::get<ChatAiService>(kChatAiServiceName);
+// -----------------------------------------------------------------------------
+// Optional Service Lookups
+// -----------------------------------------------------------------------------
+
+ChatAiService* GetChatAiService() {
+    auto* svc = api::get<ChatAiService>("chat_ai");
     return (svc != nullptr && svc->version == 1) ? svc : nullptr;
 }
 
-void ShowInfoMessage(const std::string& text) {
-    if (ChatAiService* chat = GetChatAi(); chat != nullptr && chat->begin_ai_message != nullptr) {
-        (void)chat->begin_ai_message(text.c_str());
+ChatPanelService* GetChatPanelService() {
+    auto* svc = api::get<ChatPanelService>("chat_panel");
+    return (svc != nullptr && svc->version == 1) ? svc : nullptr;
+}
+
+void ShowNotice(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    if (ChatAiService* svc = GetChatAiService(); svc != nullptr && svc->append_notice != nullptr) {
+        svc->append_notice(text.c_str());
     }
 }
 
+uint64_t ActiveSessionId() {
+    if (ChatPanelService* panel = GetChatPanelService();
+        panel != nullptr && panel->get_active_session_id != nullptr) {
+        return panel->get_active_session_id();
+    }
+    return 0;
+}
+
+size_t SessionMessageCount(uint64_t session_id) {
+    if (session_id == 0) {
+        return 0;
+    }
+    if (ChatPanelService* panel = GetChatPanelService();
+        panel != nullptr && panel->get_session_message_count != nullptr) {
+        return panel->get_session_message_count(session_id);
+    }
+    return 0;
+}
+
 // -----------------------------------------------------------------------------
-// String Helpers
+// String & UTF-8 Safety Helpers (Protects Hindi Matras & Emojis)
 // -----------------------------------------------------------------------------
 
-std::string_view Trim(std::string_view s) noexcept {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+std::string_view TrimView(std::string_view s) noexcept {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
         s.remove_prefix(1);
     }
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
         s.remove_suffix(1);
     }
     return s;
 }
 
-std::string ToLower(std::string_view s) {
-    std::string out(s);
-    for (char& ch : out) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return out;
-}
-
-bool ContainsIgnoreCase(std::string_view haystack, std::string_view needle) {
-    if (needle.empty() || needle.size() > haystack.size()) {
-        return false;
-    }
-    const std::string h = ToLower(haystack);
-    const std::string n = ToLower(needle);
-    return h.find(n) != std::string::npos;
-}
-
-std::string MaskKey(std::string_view key) {
-    if (key.empty()) {
-        return "(not set)";
-    }
-    if (key.size() <= 8) {
-        return "****";
-    }
-    return std::string(key.substr(0, 4)) + "..." + std::string(key.substr(key.size() - 4));
-}
-
-bool LooksLikeCloudHost(std::string_view url) {
-    return ContainsIgnoreCase(url, "googleapis.com") ||
-           ContainsIgnoreCase(url, "groq.com") ||
-           ContainsIgnoreCase(url, "openai.com") ||
-           ContainsIgnoreCase(url, "openrouter.ai");
-}
-
-// -----------------------------------------------------------------------------
-// Private Internal Storage Config (key=value, atomic write)
-// -----------------------------------------------------------------------------
-
-std::string EscapeConfigValue(std::string_view s) {
+std::string ToLowerAscii(std::string_view s) {
     std::string out;
     out.reserve(s.size());
-    for (char ch : s) {
-        if (ch == '\\') {
-            out += "\\\\";
-        } else if (ch == '\n') {
-            out += "\\n";
-        } else if (ch == '\r') {
-            out += "\\r";
-        } else {
-            out.push_back(ch);
-        }
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     return out;
 }
 
-std::string UnescapeConfigValue(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            const char next = s[++i];
-            if (next == 'n') {
-                out.push_back('\n');
-            } else if (next == 'r') {
-                out.push_back('\r');
-            } else {
-                out.push_back(next);
-            }
-        } else {
-            out.push_back(s[i]);
-        }
-    }
-    return out;
-}
-
-std::string GetConfigPath() {
-    const char* dir = SDL_GetAndroidInternalStoragePath();
-    if (dir == nullptr || dir[0] == '\0') {
-        return {};
-    }
-    std::string path(dir);
-    if (path.back() != '/') {
-        path.push_back('/');
-    }
-    path += kConfigFileName;
-    return path;
-}
-
-void LoadConfig(AiConfig& cfg) {
-    const std::string path = GetConfigPath();
-    if (path.empty()) {
-        return;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        return;
-    }
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos || eq == 0) {
-            continue;
-        }
-        const std::string_view k(line.data(), eq);
-        const std::string v = UnescapeConfigValue(
-            std::string_view(line.data() + eq + 1, line.size() - eq - 1));
-        if (k == "url" && !v.empty()) {
-            cfg.url = v;
-        } else if (k == "key") {
-            cfg.key = v;
-        } else if (k == "model" && !v.empty()) {
-            cfg.model = v;
-        } else if (k == "system") {
-            cfg.system_prompt = v;
-        }
-    }
-}
-
-bool SaveConfig(const AiConfig& cfg) {
-    const std::string path = GetConfigPath();
-    if (path.empty()) {
+bool EndsWithIgnoreCase(std::string_view s, std::string_view suffix) noexcept {
+    if (s.size() < suffix.size()) {
         return false;
     }
-    const std::string tmp_path = path + ".tmp";
-    {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
-        }
-        out << "url="    << EscapeConfigValue(cfg.url)           << '\n'
-            << "key="    << EscapeConfigValue(cfg.key)           << '\n'
-            << "model="  << EscapeConfigValue(cfg.model)         << '\n'
-            << "system=" << EscapeConfigValue(cfg.system_prompt) << '\n';
-        out.flush();
-        if (!out.good()) {
-            return false;
-        }
-    }
-    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        std::remove(path.c_str());
-        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-            std::remove(tmp_path.c_str());
+    const size_t offset = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[offset + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
             return false;
         }
     }
     return true;
 }
 
-// -----------------------------------------------------------------------------
-// Minimal Dependency-Free JSON Encoder / Decoder (UTF-8 + Surrogate Pairs)
-// -----------------------------------------------------------------------------
-
-void AppendJsonEscaped(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    char buf[7];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
+bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
         }
     }
-    out.push_back('"');
+    return true;
 }
 
-void AppendUtf8(std::string& out, uint32_t cp) {
+size_t Utf8ExpectedLen(unsigned char lead) noexcept {
+    if ((lead & 0x80u) == 0x00u) return 1;
+    if ((lead & 0xE0u) == 0xC0u) return 2;
+    if ((lead & 0xF0u) == 0xE0u) return 3;
+    if ((lead & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+// Decodes one UTF-8 codepoint at pos and advances pos by at least 1 byte.
+uint32_t DecodeUtf8(std::string_view s, size_t& pos) noexcept {
+    if (pos >= s.size()) {
+        return 0;
+    }
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    const size_t len = Utf8ExpectedLen(b0);
+    if (len == 1 || pos + len > s.size()) {
+        ++pos;
+        return b0;
+    }
+    for (size_t i = 1; i < len; ++i) {
+        if ((static_cast<unsigned char>(s[pos + i]) & 0xC0u) != 0x80u) {
+            ++pos;
+            return b0;
+        }
+    }
+    uint32_t cp = 0;
+    if (len == 2) {
+        cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3Fu);
+    } else if (len == 3) {
+        cp = ((b0 & 0x0Fu) << 12) |
+             ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
+             (static_cast<unsigned char>(s[pos + 2]) & 0x3Fu);
+    } else {
+        cp = ((b0 & 0x07u) << 18) |
+             ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
+             ((static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
+             (static_cast<unsigned char>(s[pos + 3]) & 0x3Fu);
+    }
+    pos += len;
+    return cp;
+}
+
+void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
     if (cp <= 0x7Fu) {
         out.push_back(static_cast<char>(cp));
     } else if (cp <= 0x7FFu) {
@@ -300,49 +309,200 @@ void AppendUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-bool ParseHex4(std::string_view s, size_t pos, uint32_t& out) {
+bool IsCombiningOrModifier(uint32_t cp) noexcept {
+    // Devanagari signs, matras, nukta, vedic accents
+    if ((cp >= 0x0900u && cp <= 0x0903u) ||
+        (cp >= 0x093Au && cp <= 0x094Cu) ||
+        (cp >= 0x094Eu && cp <= 0x094Fu) ||
+        (cp >= 0x0951u && cp <= 0x0957u) ||
+        (cp >= 0x0962u && cp <= 0x0963u)) {
+        return true;
+    }
+    // General combining diacritical marks, variation selectors, emoji skin tones
+    return (cp >= 0x0300u && cp <= 0x036Fu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+           (cp >= 0x1F3FBu && cp <= 0x1F3FFu);
+}
+
+// Holds back an incomplete trailing UTF-8 sequence split across chunk boundaries.
+void AppendUtf8Safe(std::string& pending, std::string& dest, std::string_view incoming) {
+    if (incoming.empty()) {
+        return;
+    }
+    std::string combined;
+    std::string_view src = incoming;
+    if (!pending.empty()) {
+        combined = std::move(pending);
+        pending.clear();
+        combined.append(incoming.data(), incoming.size());
+        src = combined;
+    }
+
+    const size_t n = src.size();
+    size_t scan_limit = std::min<size_t>(n, 3);
+    size_t cut = n;
+    for (size_t back = 1; back <= scan_limit; ++back) {
+        const auto b = static_cast<unsigned char>(src[n - back]);
+        if ((b & 0xC0u) != 0x80u) {
+            const size_t expected = Utf8ExpectedLen(b);
+            if (expected > back) {
+                cut = n - back;
+            }
+            break;
+        }
+    }
+
+    dest.append(src.data(), cut);
+    if (cut < n) {
+        pending.assign(src.data() + cut, n - cut);
+    }
+}
+
+// Advances by at least one complete visual cluster (keeps Devanagari matras,
+// halant conjuncts, and ZWJ emoji sequences intact while typing smoothly).
+size_t AdvanceVisualCluster(std::string_view s, size_t pos) noexcept {
+    if (pos >= s.size()) {
+        return s.size();
+    }
+    uint32_t cp = DecodeUtf8(s, pos);
+    int safety = 0;
+    while (pos < s.size() && safety < 16) {
+        ++safety;
+        if (cp == 0x200Du || cp == 0x094Du) { // ZWJ or Devanagari halant
+            cp = DecodeUtf8(s, pos);
+            continue;
+        }
+        size_t peek = pos;
+        const uint32_t next = DecodeUtf8(s, peek);
+        if (IsCombiningOrModifier(next) || next == 0x200Du || next == 0x094Du) {
+            pos = peek;
+            cp = next;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+std::string TruncateUtf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return std::string(s);
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(s.substr(0, cut));
+}
+
+std::string MaskApiKey(std::string_view key) {
+    if (key.empty()) {
+        return "(set nahi hai)";
+    }
+    if (key.size() <= 8) {
+        return "****";
+    }
+    return std::string(key.substr(0, 4)) + "..." + std::string(key.substr(key.size() - 4));
+}
+
+std::string NormalizeEndpointUrl(std::string_view raw) {
+    std::string url(TrimView(raw));
+    if (url.empty()) {
+        return {};
+    }
+    if (EndsWithIgnoreCase(url, "/v1") || EndsWithIgnoreCase(url, "/openai")) {
+        url += "/chat/completions";
+    } else if (EndsWithIgnoreCase(url, "/v1/") || EndsWithIgnoreCase(url, "/openai/")) {
+        url += "chat/completions";
+    }
+    return url;
+}
+
+bool IsLocalEndpoint(std::string_view url) {
+    const std::string low = ToLowerAscii(url);
+    return low.find("://localhost") != std::string::npos ||
+           low.find("://127.0.0.1") != std::string::npos ||
+           low.find("://192.168.") != std::string::npos ||
+           low.find("://10.") != std::string::npos ||
+           low.find("://[::1]") != std::string::npos;
+}
+
+// -----------------------------------------------------------------------------
+// Minimal Self-Contained JSON Escaper & Structural Path Extractor
+// -----------------------------------------------------------------------------
+
+void AppendJsonEscaped(std::string& out, std::string_view s) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+void SkipJsonWs(std::string_view s, size_t& pos) noexcept {
+    while (pos < s.size()) {
+        const char c = s[pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            ++pos;
+        } else {
+            break;
+        }
+    }
+}
+
+int HexVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool ParseHex4(std::string_view s, size_t pos, uint32_t& out) noexcept {
     if (pos + 4 > s.size()) {
         return false;
     }
     uint32_t val = 0;
     for (size_t i = 0; i < 4; ++i) {
-        const char ch = s[pos + i];
-        uint32_t digit = 0;
-        if (ch >= '0' && ch <= '9') {
-            digit = static_cast<uint32_t>(ch - '0');
-        } else if (ch >= 'a' && ch <= 'f') {
-            digit = 10u + static_cast<uint32_t>(ch - 'a');
-        } else if (ch >= 'A' && ch <= 'F') {
-            digit = 10u + static_cast<uint32_t>(ch - 'A');
-        } else {
+        const int h = HexVal(s[pos + i]);
+        if (h < 0) {
             return false;
         }
-        val = (val << 4) | digit;
+        val = (val << 4) | static_cast<uint32_t>(h);
     }
     out = val;
     return true;
 }
 
-void SkipWs(std::string_view s, size_t& pos) noexcept {
-    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
-        ++pos;
-    }
-}
-
 bool ParseJsonString(std::string_view s, size_t& pos, std::string& out) {
-    SkipWs(s, pos);
+    out.clear();
     if (pos >= s.size() || s[pos] != '"') {
         return false;
     }
     ++pos;
-    out.clear();
     while (pos < s.size()) {
-        const char ch = s[pos++];
-        if (ch == '"') {
+        const char c = s[pos++];
+        if (c == '"') {
             return true;
         }
-        if (ch != '\\') {
-            out.push_back(ch);
+        if (c != '\\') {
+            out.push_back(c);
             continue;
         }
         if (pos >= s.size()) {
@@ -359,22 +519,21 @@ bool ParseJsonString(std::string_view s, size_t& pos, std::string& out) {
             case 'r':  out.push_back('\r'); break;
             case 't':  out.push_back('\t'); break;
             case 'u': {
-                uint32_t u1 = 0;
-                if (!ParseHex4(s, pos, u1)) {
+                uint32_t cp = 0;
+                if (!ParseHex4(s, pos, cp)) {
                     return false;
                 }
                 pos += 4;
-                if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
-                    pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
-                    uint32_t u2 = 0;
-                    if (ParseHex4(s, pos + 2, u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                // Handle UTF-16 surrogate pairs (emojis, etc.)
+                if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                    pos + 2 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                    uint32_t low = 0;
+                    if (ParseHex4(s, pos + 2, low) && low >= 0xDC00u && low <= 0xDFFFu) {
                         pos += 6;
-                        const uint32_t cp = 0x10000u + ((u1 - 0xD800u) << 10) + (u2 - 0xDC00u);
-                        AppendUtf8(out, cp);
-                        break;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
                     }
                 }
-                AppendUtf8(out, u1);
+                AppendUtf8Codepoint(out, cp);
                 break;
             }
             default:
@@ -385,83 +544,88 @@ bool ParseJsonString(std::string_view s, size_t& pos, std::string& out) {
     return false;
 }
 
-bool SkipJsonValue(std::string_view s, size_t& pos, int depth) {
-    if (depth > kMaxJsonDepth) {
+bool SkipJsonString(std::string_view s, size_t& pos) noexcept {
+    if (pos >= s.size() || s[pos] != '"') {
         return false;
     }
-    SkipWs(s, pos);
+    ++pos;
+    while (pos < s.size()) {
+        const char c = s[pos++];
+        if (c == '"') {
+            return true;
+        }
+        if (c == '\\') {
+            if (pos >= s.size()) {
+                return false;
+            }
+            ++pos;
+        }
+    }
+    return false;
+}
+
+bool SkipJsonValue(std::string_view s, size_t& pos, int depth = 0) noexcept {
+    if (depth > 64) {
+        return false;
+    }
+    SkipJsonWs(s, pos);
     if (pos >= s.size()) {
         return false;
     }
-    const char ch = s[pos];
-    if (ch == '"') {
-        std::string dummy;
-        return ParseJsonString(s, pos, dummy);
+    const char c = s[pos];
+    if (c == '"') {
+        return SkipJsonString(s, pos);
     }
-    if (ch == '{') {
+    if (c == '{') {
         ++pos;
-        SkipWs(s, pos);
+        SkipJsonWs(s, pos);
         if (pos < s.size() && s[pos] == '}') {
             ++pos;
             return true;
         }
         while (pos < s.size()) {
-            std::string key;
-            if (!ParseJsonString(s, pos, key)) {
-                return false;
-            }
-            SkipWs(s, pos);
-            if (pos >= s.size() || s[pos] != ':') {
-                return false;
-            }
+            SkipJsonWs(s, pos);
+            if (!SkipJsonString(s, pos)) return false;
+            SkipJsonWs(s, pos);
+            if (pos >= s.size() || s[pos] != ':') return false;
             ++pos;
-            if (!SkipJsonValue(s, pos, depth + 1)) {
-                return false;
-            }
-            SkipWs(s, pos);
-            if (pos >= s.size()) {
-                return false;
-            }
+            if (!SkipJsonValue(s, pos, depth + 1)) return false;
+            SkipJsonWs(s, pos);
+            if (pos >= s.size()) return false;
             if (s[pos] == '}') {
                 ++pos;
                 return true;
             }
-            if (s[pos] != ',') {
-                return false;
-            }
+            if (s[pos] != ',') return false;
             ++pos;
         }
         return false;
     }
-    if (ch == '[') {
+    if (c == '[') {
         ++pos;
-        SkipWs(s, pos);
+        SkipJsonWs(s, pos);
         if (pos < s.size() && s[pos] == ']') {
             ++pos;
             return true;
         }
         while (pos < s.size()) {
-            if (!SkipJsonValue(s, pos, depth + 1)) {
-                return false;
-            }
-            SkipWs(s, pos);
-            if (pos >= s.size()) {
-                return false;
-            }
+            if (!SkipJsonValue(s, pos, depth + 1)) return false;
+            SkipJsonWs(s, pos);
+            if (pos >= s.size()) return false;
             if (s[pos] == ']') {
                 ++pos;
                 return true;
             }
-            if (s[pos] != ',') {
-                return false;
-            }
+            if (s[pos] != ',') return false;
             ++pos;
         }
         return false;
     }
+    // Primitive: number, true, false, null
     while (pos < s.size()) {
-        const char c = s[pos];
-        if (c == ',' || c == '}' || c == ']' || std::isspace(static_cast<unsigned char>(c))) {
+        const char ch = s[pos];
+        if (ch == ',' || ch == '}' || ch == ']' ||
+            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
             break;
         }
         ++pos;
@@ -469,41 +633,36 @@ bool SkipJsonValue(std::string_view s, size_t& pos, int depth) {
     return true;
 }
 
-bool FindObjectField(std::string_view obj, std::string_view target, std::string_view& out_val) {
-    size_t pos = 0;
-    SkipWs(obj, pos);
-    if (pos >= obj.size() || obj[pos] != '{') {
+bool FindJsonField(std::string_view s, size_t obj_pos, std::string_view key, size_t& val_pos) {
+    SkipJsonWs(s, obj_pos);
+    if (obj_pos >= s.size() || s[obj_pos] != '{') {
         return false;
     }
-    ++pos;
-    SkipWs(obj, pos);
-    if (pos < obj.size() && obj[pos] == '}') {
-        return false;
-    }
-    std::string key;
-    while (pos < obj.size()) {
-        if (!ParseJsonString(obj, pos, key)) {
+    size_t pos = obj_pos + 1;
+    std::string cur_key;
+    while (pos < s.size()) {
+        SkipJsonWs(s, pos);
+        if (pos < s.size() && s[pos] == '}') {
             return false;
         }
-        SkipWs(obj, pos);
-        if (pos >= obj.size() || obj[pos] != ':') {
+        if (!ParseJsonString(s, pos, cur_key)) {
+            return false;
+        }
+        SkipJsonWs(s, pos);
+        if (pos >= s.size() || s[pos] != ':') {
             return false;
         }
         ++pos;
-        SkipWs(obj, pos);
-        const size_t val_start = pos;
-        if (!SkipJsonValue(obj, pos, 0)) {
-            return false;
-        }
-        if (key == target) {
-            out_val = obj.substr(val_start, pos - val_start);
+        SkipJsonWs(s, pos);
+        if (cur_key == key) {
+            val_pos = pos;
             return true;
         }
-        SkipWs(obj, pos);
-        if (pos >= obj.size() || obj[pos] == '}') {
+        if (!SkipJsonValue(s, pos)) {
             return false;
         }
-        if (obj[pos] != ',') {
+        SkipJsonWs(s, pos);
+        if (pos >= s.size() || s[pos] != ',') {
             return false;
         }
         ++pos;
@@ -511,545 +670,1051 @@ bool FindObjectField(std::string_view obj, std::string_view target, std::string_
     return false;
 }
 
-bool GetFirstArrayElement(std::string_view arr, std::string_view& out_elem) {
-    size_t pos = 0;
-    SkipWs(arr, pos);
-    if (pos >= arr.size() || arr[pos] != '[') {
+bool FindJsonArrayFirst(std::string_view s, size_t arr_pos, size_t& elem_pos) {
+    SkipJsonWs(s, arr_pos);
+    if (arr_pos >= s.size() || s[arr_pos] != '[') {
         return false;
     }
-    ++pos;
-    SkipWs(arr, pos);
-    if (pos >= arr.size() || arr[pos] == ']') {
+    size_t pos = arr_pos + 1;
+    SkipJsonWs(s, pos);
+    if (pos >= s.size() || s[pos] == ']') {
         return false;
     }
-    const size_t start = pos;
-    if (!SkipJsonValue(arr, pos, 0)) {
-        return false;
-    }
-    out_elem = arr.substr(start, pos - start);
+    elem_pos = pos;
     return true;
 }
 
-bool ExtractChoiceContent(std::string_view json, std::string_view container_key, std::string& out) {
-    std::string_view choices;
-    std::string_view first;
-    std::string_view container;
-    std::string_view content;
-    if (!FindObjectField(json, "choices", choices) ||
-        !GetFirstArrayElement(choices, first) ||
-        !FindObjectField(first, container_key, container) ||
-        !FindObjectField(container, "content", content)) {
-        return false;
-    }
+// Walks a path of object keys (use "0" for first array element) and parses a string leaf.
+bool ExtractJsonString(
+    std::string_view json,
+    std::initializer_list<std::string_view> path,
+    std::string& out) {
+    out.clear();
     size_t pos = 0;
-    return ParseJsonString(content, pos, out);
-}
-
-std::string ExtractErrorMessage(std::string_view body) {
-    std::string_view err_val;
-    std::string msg;
-    if (FindObjectField(body, "error", err_val)) {
-        size_t pos = 0;
-        if (ParseJsonString(err_val, pos, msg) && !msg.empty()) {
-            return msg;
-        }
-        std::string_view msg_val;
-        if (FindObjectField(err_val, "message", msg_val)) {
-            pos = 0;
-            if (ParseJsonString(msg_val, pos, msg) && !msg.empty()) {
-                return msg;
+    SkipJsonWs(json, pos);
+    for (std::string_view key : path) {
+        if (key == "0") {
+            if (!FindJsonArrayFirst(json, pos, pos)) {
+                return false;
+            }
+        } else {
+            if (!FindJsonField(json, pos, key, pos)) {
+                return false;
             }
         }
     }
-    std::string_view msg_val;
-    if (FindObjectField(body, "message", msg_val)) {
-        size_t pos = 0;
-        if (ParseJsonString(msg_val, pos, msg) && !msg.empty()) {
-            return msg;
-        }
+    SkipJsonWs(json, pos);
+    if (pos >= json.size() || json[pos] != '"') {
+        return false;
     }
-    const std::string_view trimmed = Trim(body);
-    if (trimmed.size() > 240) {
-        return std::string(trimmed.substr(0, 240)) + "...";
-    }
-    return std::string(trimmed);
+    return ParseJsonString(json, pos, out);
 }
 
-std::string BuildRequestJson(const AiConfig& cfg, const std::vector<ChatMessage>& history) {
+// -----------------------------------------------------------------------------
+// Corrupt-Proof Atomic Settings Storage (SDL_GetPrefPath)
+// -----------------------------------------------------------------------------
+
+std::string GetStorageDir() {
+    char* pref = SDL_GetPrefPath("Ultron", "ObsidianWing");
+    if (pref == nullptr) {
+        return {};
+    }
+    std::string dir(pref);
+    SDL_free(pref);
+    return dir;
+}
+
+bool WriteExact(SDL_IOStream* stream, const void* data, size_t bytes) {
+    return bytes == 0 || SDL_WriteIO(stream, data, bytes) == bytes;
+}
+
+bool ReadExact(SDL_IOStream* stream, void* data, size_t bytes) {
+    return bytes == 0 || SDL_ReadIO(stream, data, bytes) == bytes;
+}
+
+bool WriteString(SDL_IOStream* stream, const std::string& s) {
+    if (s.size() > 1024u * 1024u) {
+        return false;
+    }
+    const auto len = static_cast<uint32_t>(s.size());
+    return WriteExact(stream, &len, sizeof(len)) && WriteExact(stream, s.data(), len);
+}
+
+bool ReadString(SDL_IOStream* stream, std::string& out, uint32_t max_len) {
+    uint32_t len = 0;
+    if (!ReadExact(stream, &len, sizeof(len)) || len > max_len) {
+        return false;
+    }
+    out.resize(len);
+    return ReadExact(stream, out.data(), len);
+}
+
+bool WriteConfigFile(const std::string& path, const AiConfig& cfg) {
+    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "wb");
+    if (stream == nullptr) {
+        return false;
+    }
+    const uint32_t version = kConfigVersion;
+    const bool ok =
+        WriteExact(stream, kConfigMagic, sizeof(kConfigMagic)) &&
+        WriteExact(stream, &version, sizeof(version)) &&
+        WriteExact(stream, &cfg.max_context_messages, sizeof(cfg.max_context_messages)) &&
+        WriteString(stream, cfg.url) &&
+        WriteString(stream, cfg.api_key) &&
+        WriteString(stream, cfg.model) &&
+        WriteString(stream, cfg.system_prompt);
+    const bool closed = SDL_CloseIO(stream);
+    return ok && closed;
+}
+
+void SaveConfig() {
+    const std::string dir = GetStorageDir();
+    if (dir.empty()) {
+        return;
+    }
+    const std::string final_path = dir + kConfigFile;
+    const std::string temp_path  = dir + kConfigTemp;
+    if (WriteConfigFile(temp_path, g_state.config)) {
+        if (std::rename(temp_path.c_str(), final_path.c_str()) != 0) {
+            std::remove(final_path.c_str());
+            if (std::rename(temp_path.c_str(), final_path.c_str()) != 0) {
+                std::remove(temp_path.c_str());
+                WriteConfigFile(final_path, g_state.config);
+            }
+        }
+    }
+}
+
+void LoadConfig() {
+    if (g_state.config_loaded) {
+        return;
+    }
+    g_state.config_loaded = true;
+
+    const std::string dir = GetStorageDir();
+    if (dir.empty()) {
+        return;
+    }
+    const std::string path = dir + kConfigFile;
+    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "rb");
+    if (stream == nullptr) {
+        SDL_ClearError();
+        return;
+    }
+
+    char magic[4]{};
+    uint32_t version = 0;
+    AiConfig loaded{};
+
+    const bool ok =
+        ReadExact(stream, magic, sizeof(magic)) &&
+        std::memcmp(magic, kConfigMagic, sizeof(kConfigMagic)) == 0 &&
+        ReadExact(stream, &version, sizeof(version)) &&
+        version == kConfigVersion &&
+        ReadExact(stream, &loaded.max_context_messages, sizeof(loaded.max_context_messages)) &&
+        ReadString(stream, loaded.url, 4096u) &&
+        ReadString(stream, loaded.api_key, 4096u) &&
+        ReadString(stream, loaded.model, 1024u) &&
+        ReadString(stream, loaded.system_prompt, 65536u);
+
+    SDL_CloseIO(stream);
+    if (ok) {
+        loaded.max_context_messages = std::clamp(
+            loaded.max_context_messages, kMinContextLimit, kMaxContextLimit);
+        g_state.config = std::move(loaded);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Message Count Reminders (1000, then +500: 1500, 2000, ... + Reopen)
+// -----------------------------------------------------------------------------
+
+size_t NextMilestoneAfter(size_t count) noexcept {
+    if (count < kFirstReminderMilestone) {
+        return kFirstReminderMilestone;
+    }
+    const size_t steps = (count - kFirstReminderMilestone) / kReminderStep + 1;
+    return kFirstReminderMilestone + steps * kReminderStep;
+}
+
+void CheckLiveMilestoneReminder(uint64_t session_id) {
+    if (session_id == 0 || session_id != ActiveSessionId()) {
+        return;
+    }
+    const size_t total = SessionMessageCount(session_id);
+    if (total < g_state.next_reminder_milestone) {
+        return;
+    }
+    g_state.next_reminder_milestone = NextMilestoneAfter(total);
+    ShowNotice(
+        "Reminder: Is chat me " + std::to_string(total) +
+        " messages ho chuke hain. Agar chaho to nayi chat shuru kar sakte ho "
+        "(koi message delete nahi hoga).");
+}
+
+// -----------------------------------------------------------------------------
+// Smart Notebook (Count + Char-Weight Window) & OpenAI Payload Builder
+// -----------------------------------------------------------------------------
+
+size_t EffectiveMaxContextChars(const AiConfig& cfg) noexcept {
+    return std::max<size_t>(
+        kMinContextChars,
+        static_cast<size_t>(cfg.max_context_messages) * kCharsPerMessageScale);
+}
+
+void TrimRamHistory() {
+    const size_t cap = std::max<size_t>(g_state.config.max_context_messages, kRamHistoryFloor);
+    if (g_state.history.size() > cap) {
+        const auto drop = static_cast<std::ptrdiff_t>(g_state.history.size() - cap);
+        g_state.history.erase(g_state.history.begin(), g_state.history.begin() + drop);
+    }
+}
+
+std::string BuildChatPayload(const AiConfig& cfg, const std::vector<HistoryEntry>& history) {
+    const size_t max_msgs  = std::clamp(cfg.max_context_messages, kMinContextLimit, kMaxContextLimit);
+    const size_t max_chars = EffectiveMaxContextChars(cfg);
+
+    // Select backwards from the latest message; always keep the very latest message.
+    size_t start_idx = history.size();
+    size_t selected_msgs = 0;
+    size_t selected_chars = 0;
+
+    while (start_idx > 0 && selected_msgs < max_msgs) {
+        const size_t next_idx = start_idx - 1;
+        const size_t len = history[next_idx].text.size();
+        if (selected_msgs > 0 && (selected_chars + len) > max_chars) {
+            break;
+        }
+        selected_chars += len;
+        ++selected_msgs;
+        start_idx = next_idx;
+    }
+
     std::string body;
-    body.reserve(512);
+    body.reserve(selected_chars + cfg.system_prompt.size() + 512);
     body += "{\"model\":";
     AppendJsonEscaped(body, cfg.model);
     body += ",\"stream\":true,\"messages\":[";
 
     bool first = true;
-    auto append_msg = [&](std::string_view role, std::string_view content) {
+    const std::string_view sys = TrimView(cfg.system_prompt);
+    if (!sys.empty()) {
+        body += "{\"role\":\"system\",\"content\":";
+        AppendJsonEscaped(body, sys);
+        body += "}";
+        first = false;
+    }
+
+    for (size_t i = start_idx; i < history.size(); ++i) {
         if (!first) {
             body.push_back(',');
         }
-        first = false;
-        body += "{\"role\":";
-        AppendJsonEscaped(body, role);
-        body += ",\"content\":";
-        AppendJsonEscaped(body, content);
+        body += history[i].is_ai ? "{\"role\":\"assistant\",\"content\":"
+                                 : "{\"role\":\"user\",\"content\":";
+        AppendJsonEscaped(body, history[i].text);
         body.push_back('}');
-    };
-
-    if (!cfg.system_prompt.empty()) {
-        append_msg("system", cfg.system_prompt);
-    }
-    for (const ChatMessage& m : history) {
-        append_msg(m.role, m.content);
+        first = false;
     }
 
     body += "]}";
     return body;
 }
 
-// -----------------------------------------------------------------------------
-// Streaming & Request Lifecycle
-// -----------------------------------------------------------------------------
-
-void CancelActiveRequest(bool remove_empty_ui_block) {
-    AiState& st = State();
-    ++st.generation;
-
-    if (st.active_req_id != 0) {
-        if (net::Service* http = net::get()) {
-            http->cancel(st.active_req_id);
-        }
-        st.active_req_id = 0;
+net::Headers BuildAuthHeaders(const AiConfig& cfg, bool accept_sse) {
+    net::Headers headers;
+    headers.emplace_back("Content-Type", "application/json; charset=utf-8");
+    if (accept_sse) {
+        headers.emplace_back("Accept", "text/event-stream");
+    } else {
+        headers.emplace_back("Accept", "application/json");
     }
-
-    if (remove_empty_ui_block && st.active_ui_id != 0 && st.reply_buffer.empty()) {
-        if (ChatAiService* chat = GetChatAi();
-            chat != nullptr && chat->remove_ai_message != nullptr) {
-            chat->remove_ai_message(st.active_ui_id);
-        }
+    if (!cfg.api_key.empty()) {
+        headers.emplace_back("Authorization", "Bearer " + cfg.api_key);
     }
-
-    st.active_ui_id = 0;
-    st.sse_buffer.clear();
-    st.non_sse_buffer.clear();
-    st.reply_buffer.clear();
-    st.saw_sse = false;
-}
-
-void TrimHistory(std::vector<ChatMessage>& history) {
-    if (history.size() > kMaxHistoryMessages) {
-        history.erase(
-            history.begin(),
-            history.begin() + static_cast<std::ptrdiff_t>(history.size() - kMaxHistoryMessages));
-    }
-}
-
-void ProcessStreamLine(AiState& st, std::string_view raw_line, bool& updated) {
-    if (!raw_line.empty() && raw_line.back() == '\r') {
-        raw_line.remove_suffix(1);
-    }
-    if (raw_line.empty()) {
-        return;
-    }
-
-    constexpr std::string_view kDataPrefix = "data:";
-    if (raw_line.size() >= kDataPrefix.size() &&
-        raw_line.substr(0, kDataPrefix.size()) == kDataPrefix) {
-        st.saw_sse = true;
-        const std::string_view payload = Trim(raw_line.substr(kDataPrefix.size()));
-        if (payload.empty() || payload == "[DONE]") {
-            return;
-        }
-        std::string delta;
-        if (ExtractChoiceContent(payload, "delta", delta) && !delta.empty()) {
-            st.reply_buffer += delta;
-            updated = true;
-        } else if (st.reply_buffer.empty() &&
-                   ExtractChoiceContent(payload, "message", delta) && !delta.empty()) {
-            st.reply_buffer += delta;
-            updated = true;
-        }
-        return;
-    }
-
-    // Ignore SSE comments/event/id/retry lines; keep raw JSON fallback if server ignores stream:true
-    if (!st.saw_sse && st.non_sse_buffer.size() + raw_line.size() < kMaxNonSseBuffer) {
-        st.non_sse_buffer.append(raw_line.data(), raw_line.size());
-        st.non_sse_buffer.push_back('\n');
-    }
-}
-
-void HandleChunk(uint64_t gen, std::string_view chunk) {
-    AiState& st = State();
-    if (gen != st.generation || st.active_ui_id == 0) {
-        return;
-    }
-
-    st.sse_buffer.append(chunk.data(), chunk.size());
-
-    bool updated = false;
-    size_t start = 0;
-    while (start < st.sse_buffer.size()) {
-        const size_t nl = st.sse_buffer.find('\n', start);
-        if (nl == std::string::npos) {
-            break;
-        }
-        ProcessStreamLine(
-            st, std::string_view(st.sse_buffer.data() + start, nl - start), updated);
-        start = nl + 1;
-    }
-    if (start > 0) {
-        st.sse_buffer.erase(0, start);
-    }
-
-    if (updated) {
-        if (ChatAiService* chat = GetChatAi();
-            chat != nullptr && chat->update_ai_message != nullptr) {
-            chat->update_ai_message(st.active_ui_id, st.reply_buffer.c_str());
-        }
-    }
-}
-
-void HandleComplete(uint64_t gen, net::Response res) {
-    AiState& st = State();
-    if (gen != st.generation) {
-        return;
-    }
-
-    const uint64_t ui_id = st.active_ui_id;
-    st.active_req_id = 0;
-
-    if (!st.sse_buffer.empty()) {
-        bool updated = false;
-        ProcessStreamLine(st, st.sse_buffer, updated);
-        st.sse_buffer.clear();
-    }
-
-    if (res.ok() && !st.saw_sse && st.reply_buffer.empty()) {
-        const std::string_view raw = !st.non_sse_buffer.empty()
-            ? std::string_view(st.non_sse_buffer)
-            : std::string_view(res.body);
-        std::string full;
-        if (ExtractChoiceContent(raw, "message", full)) {
-            st.reply_buffer = std::move(full);
-        }
-    }
-
-    ChatAiService* chat = GetChatAi();
-    if (res.ok()) {
-        if (!st.reply_buffer.empty()) {
-            st.history.push_back(ChatMessage{"assistant", st.reply_buffer});
-            TrimHistory(st.history);
-            if (chat != nullptr && ui_id != 0 && chat->update_ai_message != nullptr) {
-                chat->update_ai_message(ui_id, st.reply_buffer.c_str());
-            }
-        } else {
-            if (!st.history.empty() && st.history.back().role == "user") {
-                st.history.pop_back();
-            }
-            if (chat != nullptr && ui_id != 0 && chat->update_ai_message != nullptr) {
-                chat->update_ai_message(ui_id, "(Empty response from AI)");
-            }
-        }
-    } else if (!res.cancelled) {
-        if (!st.history.empty() && st.history.back().role == "user") {
-            st.history.pop_back();
-        }
-        std::string err = "Error";
-        if (res.status > 0) {
-            err += " (" + std::to_string(res.status) + ")";
-        }
-        const std::string detail = !res.body.empty()
-            ? ExtractErrorMessage(res.body)
-            : res.error;
-        if (!detail.empty()) {
-            err += ": " + detail;
-        }
-        if (chat != nullptr && ui_id != 0 && chat->update_ai_message != nullptr) {
-            chat->update_ai_message(ui_id, err.c_str());
-        }
-    }
-
-    st.active_ui_id = 0;
-    st.non_sse_buffer.clear();
-    st.reply_buffer.clear();
-    st.saw_sse = false;
+    return headers;
 }
 
 // -----------------------------------------------------------------------------
-// Slash Commands (/preset, /key, /url, /model, /system, /status, /stop, /clear)
+// Background ChatGPT-Style Auto-Title Generator
 // -----------------------------------------------------------------------------
 
-bool ApplyPreset(AiConfig& cfg, std::string_view name) {
-    const std::string p = ToLower(Trim(name));
-    if (p == "gemini") {
-        cfg.url   = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-        cfg.model = "gemini-2.5-flash";
-        return true;
-    }
-    if (p == "groq") {
-        cfg.url   = "https://api.groq.com/openai/v1/chat/completions";
-        cfg.model = "llama-3.3-70b-versatile";
-        return true;
-    }
-    if (p == "openrouter") {
-        cfg.url   = "https://openrouter.ai/api/v1/chat/completions";
-        cfg.model = "openrouter/auto";
-        return true;
-    }
-    if (p == "openai") {
-        cfg.url   = "https://api.openai.com/v1/chat/completions";
-        cfg.model = "gpt-4o-mini";
-        return true;
-    }
-    if (p == "ollama") {
-        cfg.url   = "http://192.168.1.5:11434/v1/chat/completions";
-        cfg.model = "llama3.2";
-        return true;
+bool IsTitleRequestPendingFor(uint64_t session_id) {
+    for (const PendingTitleReq& req : g_state.title_reqs) {
+        if (req.session_id == session_id) {
+            return true;
+        }
     }
     return false;
 }
 
-bool HandleCommand(std::string_view input) {
-    if (input.empty() || input.front() != '/') {
-        return false;
-    }
-
-    size_t sp = 0;
-    while (sp < input.size() && !std::isspace(static_cast<unsigned char>(input[sp]))) {
-        ++sp;
-    }
-    const std::string cmd = ToLower(input.substr(0, sp));
-    const std::string_view arg = Trim(input.substr(sp));
-
-    AiState& st = State();
-
-    if (cmd == "/help") {
-        ShowInfoMessage(
-            "Commands:\n"
-            "/preset gemini | groq | openrouter | openai | ollama\n"
-            "/key <api_key>\n"
-            "/url <endpoint_url>\n"
-            "/model <model_name>\n"
-            "/system <prompt | clear>\n"
-            "/status\n"
-            "/stop\n"
-            "/clear");
-        return true;
-    }
-
-    if (cmd == "/status") {
-        const net::Service* http = net::get();
-        const char* net_status = (http == nullptr) ? "unavailable" : (http->isOnline() ? "online" : "offline");
-        std::string out =
-            "AI Status:\n"
-            "URL: " + st.config.url + "\n"
-            "Model: " + st.config.model + "\n"
-            "Key: " + MaskKey(st.config.key) + "\n"
-            "Network: " + net_status;
-        if (!st.config.system_prompt.empty()) {
-            out += "\nSystem: " + st.config.system_prompt;
-        }
-        ShowInfoMessage(out);
-        return true;
-    }
-
-    if (cmd == "/stop") {
-        if (st.active_req_id != 0) {
-            CancelActiveRequest(true);
-            ShowInfoMessage("Stopped.");
-        } else {
-            ShowInfoMessage("No active request.");
-        }
-        return true;
-    }
-
-    if (cmd == "/clear") {
-        CancelActiveRequest(true);
-        st.history.clear();
-        ShowInfoMessage("AI memory cleared.");
-        return true;
-    }
-
-    if (cmd == "/preset") {
-        if (!ApplyPreset(st.config, arg)) {
-            ShowInfoMessage("Unknown preset. Use: gemini, groq, openrouter, openai, ollama");
-            return true;
-        }
-        const bool saved = SaveConfig(st.config);
-        std::string msg = "Preset set.\nURL: " + st.config.url + "\nModel: " + st.config.model;
-        if (ToLower(arg) == "ollama") {
-            msg += "\nTip: Replace 192.168.1.5 with your laptop IP using /url.";
-        } else if (st.config.key.empty()) {
-            msg += "\nNow set your key with: /key <api_key>";
-        }
-        if (!saved) {
-            msg += "\n(Warning: could not save to storage.)";
-        }
-        ShowInfoMessage(msg);
-        return true;
-    }
-
-    if (cmd == "/key") {
-        if (arg.empty()) {
-            ShowInfoMessage("Usage: /key <api_key>  (or /key clear)");
-            return true;
-        }
-        if (ToLower(arg) == "clear") {
-            st.config.key.clear();
-            (void)SaveConfig(st.config);
-            ShowInfoMessage("API key cleared.");
-            return true;
-        }
-        st.config.key = std::string(arg);
-        const bool saved = SaveConfig(st.config);
-        std::string msg = "API key saved (" + MaskKey(st.config.key) + ").";
-        msg += "\nPull up from bottom to start a fresh chat and hide the key bubble.";
-        if (!saved) {
-            msg += "\n(Warning: could not save to storage.)";
-        }
-        ShowInfoMessage(msg);
-        return true;
-    }
-
-    if (cmd == "/url") {
-        if (arg.empty()) {
-            ShowInfoMessage("Usage: /url https://...");
-            return true;
-        }
-        st.config.url = std::string(arg);
-        const bool saved = SaveConfig(st.config);
-        ShowInfoMessage(saved ? ("URL saved: " + st.config.url) : "URL updated (save failed).");
-        return true;
-    }
-
-    if (cmd == "/model") {
-        if (arg.empty()) {
-            ShowInfoMessage("Usage: /model <model_name>");
-            return true;
-        }
-        st.config.model = std::string(arg);
-        const bool saved = SaveConfig(st.config);
-        ShowInfoMessage(saved ? ("Model saved: " + st.config.model) : "Model updated (save failed).");
-        return true;
-    }
-
-    if (cmd == "/system") {
-        if (arg.empty() || ToLower(arg) == "clear") {
-            st.config.system_prompt.clear();
-            (void)SaveConfig(st.config);
-            ShowInfoMessage("System prompt cleared.");
-            return true;
-        }
-        st.config.system_prompt = std::string(arg);
-        const bool saved = SaveConfig(st.config);
-        ShowInfoMessage(saved ? "System prompt saved." : "System prompt updated (save failed).");
-        return true;
-    }
-
-    ShowInfoMessage("Unknown command. Type /help to see commands.");
-    return true;
+void RemoveTitleRequest(net::RequestId req_id) {
+    std::erase_if(
+        g_state.title_reqs,
+        [req_id](const PendingTitleReq& r) { return r.req_id == req_id; });
 }
 
-// -----------------------------------------------------------------------------
-// ChatAiService Callbacks (Main Thread)
-// -----------------------------------------------------------------------------
+void ApplyFallbackTitle(uint64_t session_id) {
+    if (session_id == 0) {
+        return;
+    }
+    if (ChatPanelService* panel = GetChatPanelService();
+        panel != nullptr && panel->apply_fallback_title != nullptr) {
+        panel->apply_fallback_title(session_id);
+    }
+}
 
-void OnChatSend(const char* raw_message) {
-    if (raw_message == nullptr) {
+void MaybeStartAiTitleRequest(
+    uint64_t session_id,
+    const std::string& user_text,
+    const std::string& ai_text) {
+    if (session_id == 0 || IsTitleRequestPendingFor(session_id)) {
         return;
     }
-    const std::string_view trimmed = Trim(raw_message);
-    if (trimmed.empty()) {
+    ChatPanelService* panel = GetChatPanelService();
+    if (panel == nullptr || panel->needs_ai_title == nullptr || !panel->needs_ai_title(session_id)) {
         return;
     }
-
-    if (HandleCommand(trimmed)) {
-        return;
-    }
-
-    AiState& st = State();
-    if (st.config.url.empty() || st.config.model.empty()) {
-        ShowInfoMessage("AI not configured. Type /preset gemini and /key <api_key>.");
-        return;
-    }
-    if (st.config.key.empty() && LooksLikeCloudHost(st.config.url)) {
-        ShowInfoMessage("API key missing. Set it with: /key <api_key>");
-        return;
-    }
-
-    net::Service* http = net::get();
-    if (http == nullptr) {
-        ShowInfoMessage("Network service is unavailable.");
-        return;
-    }
-    if (!http->isOnline()) {
-        ShowInfoMessage("No internet connection.");
+    net::Service* net_svc = net::get();
+    if (net_svc == nullptr || g_state.config.url.empty() || g_state.config.model.empty()) {
+        ApplyFallbackTitle(session_id);
         return;
     }
 
-    ChatAiService* chat = GetChatAi();
-    if (chat == nullptr || chat->begin_ai_message == nullptr) {
-        return;
-    }
+    const std::string snippet =
+        "User: " + TruncateUtf8(user_text, 400) +
+        "\nAssistant: " + TruncateUtf8(ai_text, 400);
 
-    // Cancel any previous in-flight reply before starting a new one.
-    if (st.active_req_id != 0) {
-        CancelActiveRequest(true);
-    }
-
-    st.history.push_back(ChatMessage{"user", std::string(trimmed)});
-    TrimHistory(st.history);
-
-    const uint64_t ui_id = chat->begin_ai_message("...");
-    if (ui_id == 0) {
-        st.history.pop_back();
-        return;
-    }
+    std::string body;
+    body.reserve(snippet.size() + 384);
+    body += "{\"model\":";
+    AppendJsonEscaped(body, g_state.config.model);
+    body += ",\"stream\":false,\"temperature\":0.3,\"max_tokens\":24,\"messages\":[";
+    body += "{\"role\":\"system\",\"content\":";
+    AppendJsonEscaped(
+        body,
+        "Create a short 2 to 4 word title for this chat in the same language. "
+        "Reply with ONLY the title, no quotes or trailing punctuation.");
+    body += "},{\"role\":\"user\",\"content\":";
+    AppendJsonEscaped(body, snippet);
+    body += "}]}";
 
     net::Request req{};
     req.method = "POST";
-    req.url = st.config.url;
-    req.body = BuildRequestJson(st.config, st.history);
-    req.stream = true;
-    req.connect_timeout_ms = kConnectTimeoutMs;
-    req.read_timeout_ms = kStreamReadTimeoutMs;
-    req.headers.emplace_back("Content-Type", "application/json; charset=utf-8");
-    req.headers.emplace_back("Accept", "text/event-stream");
-    if (!st.config.key.empty()) {
-        req.headers.emplace_back("Authorization", "Bearer " + st.config.key);
+    req.url = g_state.config.url;
+    req.headers = BuildAuthHeaders(g_state.config, false);
+    req.body = std::move(body);
+    req.stream = false;
+    req.connect_timeout_ms = kChatConnectTimeoutMs;
+    req.read_timeout_ms = kTitleReadTimeoutMs;
+
+    auto slot_id = std::make_shared<net::RequestId>(0);
+    net::Callbacks cb{};
+    cb.on_complete = [session_id, slot_id](net::Response res) {
+        if (!g_state.initialized) {
+            return;
+        }
+        RemoveTitleRequest(*slot_id);
+        if (res.cancelled) {
+            return;
+        }
+        std::string title;
+        if (res.ok() &&
+            ExtractJsonString(res.body, {"choices", "0", "message", "content"}, title)) {
+            const std::string_view clean = TrimView(title);
+            if (!clean.empty()) {
+                if (ChatPanelService* p = GetChatPanelService();
+                    p != nullptr && p->set_ai_title != nullptr) {
+                    p->set_ai_title(session_id, std::string(clean).c_str());
+                    return;
+                }
+            }
+        }
+        ApplyFallbackTitle(session_id);
+    };
+
+    const net::RequestId req_id = net_svc->send(req, std::move(cb));
+    if (req_id == 0) {
+        ApplyFallbackTitle(session_id);
+        return;
+    }
+    *slot_id = req_id;
+    g_state.title_reqs.push_back(PendingTitleReq{req_id, session_id});
+}
+
+// -----------------------------------------------------------------------------
+// Friendly Error Formatting
+// -----------------------------------------------------------------------------
+
+std::string FormatErrorMessage(const net::Response& res, std::string_view fallback_body) {
+    std::string api_err;
+    if (!res.body.empty()) {
+        ExtractJsonString(res.body, {"error", "message"}, api_err);
+    }
+    if (api_err.empty() && !fallback_body.empty()) {
+        ExtractJsonString(fallback_body, {"error", "message"}, api_err);
+    }
+    if (api_err.size() > 180) {
+        api_err = TruncateUtf8(api_err, 180) + "...";
     }
 
-    const uint64_t gen = ++st.generation;
-    st.active_ui_id = ui_id;
-    st.sse_buffer.clear();
-    st.non_sse_buffer.clear();
-    st.reply_buffer.clear();
-    st.saw_sse = false;
+    std::string msg;
+    if (res.status == 401 || res.status == 403) {
+        msg = "API key galat ya expire hai. /key se nayi key set karo.";
+    } else if (res.status == 404) {
+        msg = "URL ya model naam galat hai. /url aur /model check karo.";
+    } else if (res.status == 429) {
+        msg = "API ki limit abhi poori ho gayi hai. Thodi der baad try karo.";
+    } else if (res.status >= 500 && res.status < 600) {
+        msg = "AI server me abhi dikkat hai. Thodi der baad dobara try karo.";
+    } else if (res.status == 400) {
+        msg = "Request me galti hai (model ya URL check karo).";
+    } else if (res.status < 0) {
+        msg = "Server se connect nahi ho paya. Internet ya /url check karo.";
+    } else {
+        msg = "Error aaya (HTTP " + std::to_string(res.status) + ").";
+    }
 
-    net::Callbacks cb{};
-    cb.on_chunk = [gen](std::string_view chunk) { HandleChunk(gen, chunk); };
-    cb.on_complete = [gen](net::Response res) { HandleComplete(gen, std::move(res)); };
+    if (!api_err.empty()) {
+        msg += "\n(" + api_err + ")";
+    } else if (res.status < 0 && !res.error.empty()) {
+        msg += "\n(" + TruncateUtf8(res.error, 120) + ")";
+    }
+    return msg;
+}
 
-    const net::RequestId req_id = http->send(req, std::move(cb));
-    if (req_id == 0) {
-        st.history.pop_back();
-        st.active_ui_id = 0;
-        if (chat->update_ai_message != nullptr) {
-            chat->update_ai_message(ui_id, "Failed to start network request.");
+// -----------------------------------------------------------------------------
+// Stream Lifecycle, SSE Line Buffering & Smooth Pacing
+// -----------------------------------------------------------------------------
+
+void CancelActiveStream(bool keep_partial_visible, bool remove_if_empty) {
+    ActiveStream& st = g_state.stream;
+    ++g_state.chat_gen;
+
+    if (st.req_id != 0) {
+        if (net::Service* net_svc = net::get()) {
+            net_svc->cancel(st.req_id);
+        }
+        st.req_id = 0;
+    }
+
+    if (st.ui_msg_id != 0) {
+        if (ChatAiService* svc = GetChatAiService()) {
+            if (keep_partial_visible && !st.full_reply.empty()) {
+                if (svc->update_ai_message != nullptr) {
+                    svc->update_ai_message(st.ui_msg_id, st.full_reply.c_str());
+                }
+                if (svc->finish_ai_message != nullptr) {
+                    svc->finish_ai_message(st.ui_msg_id, false);
+                }
+            } else if (remove_if_empty && svc->remove_ai_message != nullptr) {
+                svc->remove_ai_message(st.ui_msg_id);
+            } else if (svc->finish_ai_message != nullptr) {
+                svc->finish_ai_message(st.ui_msg_id, false);
+            }
+        }
+        st.ui_msg_id = 0;
+    }
+
+    st = ActiveStream{};
+}
+
+void FinalizeCompletedReply() {
+    ActiveStream& st = g_state.stream;
+    if (st.phase == StreamPhase::Idle) {
+        return;
+    }
+
+    const uint64_t ui_id      = st.ui_msg_id;
+    const uint64_t session_id = st.session_id;
+    std::string final_reply   = std::move(st.full_reply);
+    std::string user_prompt   = std::move(st.user_prompt);
+    st = ActiveStream{};
+
+    const bool has_content = !TrimView(final_reply).empty();
+
+    if (ChatAiService* svc = GetChatAiService(); svc != nullptr && ui_id != 0) {
+        if (has_content) {
+            if (svc->update_ai_message != nullptr) {
+                svc->update_ai_message(ui_id, final_reply.c_str());
+            }
+            if (svc->finish_ai_message != nullptr) {
+                svc->finish_ai_message(ui_id, true);
+            }
+        } else if (svc->remove_ai_message != nullptr) {
+            svc->remove_ai_message(ui_id);
+        }
+    }
+
+    if (has_content) {
+        g_state.history.push_back(HistoryEntry{true, final_reply});
+        TrimRamHistory();
+        CheckLiveMilestoneReminder(session_id);
+        MaybeStartAiTitleRequest(session_id, user_prompt, final_reply);
+    } else {
+        // Pop the orphaned user prompt from RAM notebook if server returned empty reply.
+        if (!g_state.history.empty() && !g_state.history.back().is_ai) {
+            g_state.history.pop_back();
+        }
+        ShowNotice("AI ne koi jawab nahi bheja. Dobara try karo.");
+        CheckLiveMilestoneReminder(session_id);
+    }
+}
+
+void ProcessSseLine(ActiveStream& st, std::string_view line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+    }
+    if (line.empty() || line.front() == ':') {
+        return;
+    }
+    if (!StartsWithIgnoreCase(line, "data:")) {
+        if (st.raw_fallback_buffer.size() < 64u * 1024u) {
+            st.raw_fallback_buffer.append(line.data(), line.size());
         }
         return;
     }
 
-    st.active_req_id = req_id;
+    st.saw_sse_data = true;
+    line.remove_prefix(5);
+    if (!line.empty() && line.front() == ' ') {
+        line.remove_prefix(1);
+    }
+    if (line == "[DONE]") {
+        st.stream_done = true;
+        return;
+    }
+
+    std::string delta;
+    if (ExtractJsonString(line, {"choices", "0", "delta", "content"}, delta) && !delta.empty()) {
+        AppendUtf8Safe(st.pending_utf8, st.full_reply, delta);
+        st.phase = StreamPhase::Streaming;
+    }
 }
 
-void OnChatReset() {
-    CancelActiveRequest(false);
-    State().history.clear();
+void FlushSseBuffer(ActiveStream& st, bool is_final) {
+    size_t pos = 0;
+    while (pos < st.sse_buffer.size()) {
+        const size_t nl = st.sse_buffer.find('\n', pos);
+        if (nl == std::string::npos) {
+            break;
+        }
+        ProcessSseLine(st, std::string_view(st.sse_buffer).substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    if (pos > 0) {
+        st.sse_buffer.erase(0, pos);
+    }
+    if (is_final && !st.sse_buffer.empty()) {
+        ProcessSseLine(st, st.sse_buffer);
+        st.sse_buffer.clear();
+    }
+}
+
+void StepTypingPacing(double dt) {
+    ActiveStream& st = g_state.stream;
+    if (st.phase != StreamPhase::Streaming || st.ui_msg_id == 0) {
+        return;
+    }
+
+    if (st.pending_save_and_title && st.displayed_bytes >= st.full_reply.size()) {
+        FinalizeCompletedReply();
+        return;
+    }
+
+    if (st.displayed_bytes >= st.full_reply.size()) {
+        return;
+    }
+
+    st.flush_accum_sec += dt;
+    if (st.flush_accum_sec < kUiFlushIntervalSec && !st.pending_save_and_title) {
+        return;
+    }
+    st.flush_accum_sec = 0.0;
+
+    const size_t backlog = st.full_reply.size() - st.displayed_bytes;
+    size_t budget = 0;
+    if (st.pending_save_and_title && backlog <= 120) {
+        // Finish cleanly without dragging out the very last words.
+        budget = backlog;
+    } else {
+        // Adaptive catch-up: smooth when slow, faster when backlog grows (e.g. Groq).
+        const size_t proportional = backlog / 3;
+        budget = std::clamp(std::max(kMinCharsPerFlush, proportional), kMinCharsPerFlush, kMaxCharsPerFlush);
+    }
+
+    const size_t target = std::min(st.full_reply.size(), st.displayed_bytes + budget);
+    size_t next = st.displayed_bytes;
+    while (next < target) {
+        next = AdvanceVisualCluster(st.full_reply, next);
+    }
+    st.displayed_bytes = next;
+
+    if (ChatAiService* svc = GetChatAiService(); svc != nullptr && svc->update_ai_message != nullptr) {
+        if (st.displayed_bytes >= st.full_reply.size()) {
+            svc->update_ai_message(st.ui_msg_id, st.full_reply.c_str());
+        } else {
+            const std::string slice = st.full_reply.substr(0, st.displayed_bytes);
+            svc->update_ai_message(st.ui_msg_id, slice.c_str());
+        }
+    }
+
+    if (st.pending_save_and_title && st.displayed_bytes >= st.full_reply.size()) {
+        FinalizeCompletedReply();
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Plug-in Module (InitPriority = 110: after net=-20 and chat=100)
+// Slash Command Handler (Intercepted Locally — Never Saved to History)
+// -----------------------------------------------------------------------------
+
+bool OnCommandIntercept(const char* raw_message) {
+    if (!g_state.initialized || raw_message == nullptr || raw_message[0] != '/') {
+        return false;
+    }
+    LoadConfig();
+
+    const std::string_view full = TrimView(raw_message);
+    if (full.size() <= 1) {
+        return false;
+    }
+
+    size_t sp = 1;
+    while (sp < full.size() && std::isspace(static_cast<unsigned char>(full[sp])) == 0) {
+        ++sp;
+    }
+    const std::string cmd = ToLowerAscii(full.substr(1, sp - 1));
+    const std::string_view arg = TrimView(full.substr(sp));
+
+    if (cmd == "key") {
+        if (arg.empty()) {
+            ShowNotice("Current key: " + MaskApiKey(g_state.config.api_key) +
+                       "\nBadalne ke liye likho: /key <tumhari_key>");
+        } else if (ToLowerAscii(arg) == "clear") {
+            g_state.config.api_key.clear();
+            SaveConfig();
+            ShowNotice("API key hata di gayi hai.");
+        } else {
+            g_state.config.api_key = std::string(arg);
+            SaveConfig();
+            ShowNotice("API key save ho gayi: " + MaskApiKey(g_state.config.api_key));
+        }
+        return true;
+    }
+
+    if (cmd == "url") {
+        if (arg.empty()) {
+            ShowNotice("Current URL: " + g_state.config.url +
+                       "\nBadalne ke liye likho: /url <endpoint>");
+        } else {
+            g_state.config.url = NormalizeEndpointUrl(arg);
+            SaveConfig();
+            ShowNotice("URL save ho gaya: " + g_state.config.url);
+        }
+        return true;
+    }
+
+    if (cmd == "model") {
+        if (arg.empty()) {
+            ShowNotice("Current model: " + g_state.config.model +
+                       "\nBadalne ke liye likho: /model <model_name>");
+        } else {
+            g_state.config.model = std::string(arg);
+            SaveConfig();
+            ShowNotice("Model save ho gaya: " + g_state.config.model);
+        }
+        return true;
+    }
+
+    if (cmd == "preset") {
+        const std::string p = ToLowerAscii(arg);
+        if (p == "gemini") {
+            g_state.config.url =
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+            g_state.config.model = "gemini-2.5-flash";
+        } else if (p == "groq") {
+            g_state.config.url = "https://api.groq.com/openai/v1/chat/completions";
+            g_state.config.model = "llama-3.3-70b-versatile";
+        } else if (p == "openai") {
+            g_state.config.url = "https://api.openai.com/v1/chat/completions";
+            g_state.config.model = "gpt-4o-mini";
+        } else if (p == "ollama") {
+            g_state.config.url = "http://127.0.0.1:11434/v1/chat/completions";
+            g_state.config.model = "llama3.2";
+        } else {
+            ShowNotice("Available presets: /preset gemini | groq | openai | ollama");
+            return true;
+        }
+        SaveConfig();
+        std::string note = "Preset set ho gaya (" + p + ").\nModel: " + g_state.config.model;
+        if (p != "ollama" && g_state.config.api_key.empty()) {
+            note += "\nAb /key <tumhari_key> set kar lo.";
+        }
+        ShowNotice(note);
+        return true;
+    }
+
+    if (cmd == "limit") {
+        if (arg.empty()) {
+            ShowNotice(
+                "AI context limit: aakhri " + std::to_string(g_state.config.max_context_messages) +
+                " messages (badalne ke liye: /limit 24, range " +
+                std::to_string(kMinContextLimit) + "-" + std::to_string(kMaxContextLimit) + ").");
+            return true;
+        }
+        uint64_t val = 0;
+        bool valid = true;
+        for (char c : arg) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
+                valid = false;
+                break;
+            }
+            val = val * 10 + static_cast<uint64_t>(c - '0');
+            if (val > 100000) {
+                break;
+            }
+        }
+        if (!valid || val < kMinContextLimit || val > kMaxContextLimit) {
+            ShowNotice("Sahi number daalo (" + std::to_string(kMinContextLimit) + " se " +
+                       std::to_string(kMaxContextLimit) + " tak), jaise: /limit 24");
+            return true;
+        }
+        g_state.config.max_context_messages = static_cast<uint32_t>(val);
+        SaveConfig();
+        ShowNotice("AI context limit set ho gayi: aakhri " +
+                   std::to_string(g_state.config.max_context_messages) + " messages.");
+        return true;
+    }
+
+    if (cmd == "system") {
+        if (arg.empty()) {
+            ShowNotice(g_state.config.system_prompt.empty()
+                           ? "System prompt khali hai. Set karne ke liye: /system <instructions>"
+                           : "System prompt:\n" + g_state.config.system_prompt);
+        } else if (ToLowerAscii(arg) == "clear") {
+            g_state.config.system_prompt.clear();
+            SaveConfig();
+            ShowNotice("System prompt hata diya gaya hai.");
+        } else {
+            g_state.config.system_prompt = std::string(arg);
+            SaveConfig();
+            ShowNotice("System prompt save ho gaya.");
+        }
+        return true;
+    }
+
+    if (cmd == "stop") {
+        if (g_state.stream.phase == StreamPhase::Idle) {
+            ShowNotice("Abhi koi jawab nahi chal raha hai.");
+        } else {
+            // Keep whatever already streamed visible on screen, without saving to history.
+            if (!g_state.history.empty() && !g_state.history.back().is_ai) {
+                g_state.history.pop_back();
+            }
+            CancelActiveStream(true, true);
+        }
+        return true;
+    }
+
+    if (cmd == "clear" || cmd == "new") {
+        if (ChatAiService* svc = GetChatAiService(); svc != nullptr && svc->new_chat != nullptr) {
+            svc->new_chat();
+        }
+        return true;
+    }
+
+    if (cmd == "status") {
+        const uint64_t sid = ActiveSessionId();
+        const size_t total = SessionMessageCount(sid);
+        net::Service* net_svc = net::get();
+        const char* net_str = (net_svc == nullptr)
+            ? "disabled"
+            : (net_svc->isOnline() ? "online" : "offline");
+
+        ShowNotice(
+            "Model: " + g_state.config.model +
+            "\nURL: " + g_state.config.url +
+            "\nKey: " + MaskApiKey(g_state.config.api_key) +
+            "\nAI limit: " + std::to_string(g_state.config.max_context_messages) + " messages" +
+            "\nIs chat me total: " + std::to_string(total) + " messages" +
+            "\nNetwork: " + net_str);
+        return true;
+    }
+
+    if (cmd == "help") {
+        ShowNotice(
+            "Commands:\n"
+            "/preset gemini | groq | openai | ollama\n"
+            "/key <api_key>\n"
+            "/model <name>\n"
+            "/url <endpoint>\n"
+            "/limit <2-200>\n"
+            "/system <text | clear>\n"
+            "/status  /stop  /clear");
+        return true;
+    }
+
+    return false;
+}
+
+// -----------------------------------------------------------------------------
+// Callbacks Invoked by home.cpp via "chat_ai" Service
+// -----------------------------------------------------------------------------
+
+void OnAiReset() {
+    if (!g_state.initialized) {
+        return;
+    }
+    CancelActiveStream(false, false);
+    g_state.history.clear();
+}
+
+void OnAiHistoryLoaded(
+    const ChatMessageItem* items,
+    size_t count,
+    size_t /*start_index*/,
+    size_t total_count) {
+    if (!g_state.initialized) {
+        return;
+    }
+    LoadConfig();
+
+    g_state.history.clear();
+    if (items != nullptr && count > 0) {
+        const size_t keep = std::max<size_t>(g_state.config.max_context_messages, kRamHistoryFloor);
+        const size_t begin = (count > keep) ? (count - keep) : 0;
+        g_state.history.reserve(count - begin);
+        for (size_t i = begin; i < count; ++i) {
+            if (items[i].text != nullptr && items[i].text[0] != '\0') {
+                g_state.history.push_back(HistoryEntry{items[i].is_ai, std::string(items[i].text)});
+            }
+        }
+    }
+
+    const uint64_t sid = ActiveSessionId();
+    if (sid == 0) {
+        g_state.last_opened_session_id = 0;
+        g_state.next_reminder_milestone = kFirstReminderMilestone;
+        return;
+    }
+
+    const bool newly_opened = (sid != g_state.last_opened_session_id);
+    g_state.last_opened_session_id = sid;
+    g_state.next_reminder_milestone = NextMilestoneAfter(total_count);
+
+    if (newly_opened && total_count >= kFirstReminderMilestone) {
+        ShowNotice(
+            "Is chat me " + std::to_string(total_count) +
+            " messages ho chuke hain. Agar chaho to nayi chat shuru kar sakte ho "
+            "(koi message delete nahi hoga).");
+    }
+}
+
+void OnAiSend(const char* raw_message) {
+    if (!g_state.initialized || raw_message == nullptr || raw_message[0] == '\0') {
+        return;
+    }
+    LoadConfig();
+
+    // home.cpp has already marked any previous unfinished block as ephemeral.
+    CancelActiveStream(false, false);
+
+    const uint64_t session_id = ActiveSessionId();
+    if (session_id != 0 && session_id != g_state.last_opened_session_id) {
+        g_state.last_opened_session_id = session_id;
+        g_state.next_reminder_milestone = kFirstReminderMilestone;
+    }
+
+    if (g_state.config.url.empty() || g_state.config.model.empty()) {
+        ShowNotice("Pehle /preset gemini (ya /url aur /model) set karo.");
+        CheckLiveMilestoneReminder(session_id);
+        return;
+    }
+    if (g_state.config.api_key.empty() && !IsLocalEndpoint(g_state.config.url)) {
+        ShowNotice("API key set nahi hai. Pehle /key <tumhari_key> bhejo.");
+        CheckLiveMilestoneReminder(session_id);
+        return;
+    }
+
+    net::Service* net_svc = net::get();
+    if (net_svc == nullptr) {
+        ShowNotice("Network module ready nahi hai.");
+        CheckLiveMilestoneReminder(session_id);
+        return;
+    }
+    if (!IsLocalEndpoint(g_state.config.url) && !net_svc->isOnline()) {
+        ShowNotice("Internet band hai. Connection check karke dobara bhejo.");
+        ApplyFallbackTitle(session_id);
+        CheckLiveMilestoneReminder(session_id);
+        return;
+    }
+
+    ChatAiService* chat_ai = GetChatAiService();
+    if (chat_ai == nullptr || chat_ai->begin_ai_message == nullptr) {
+        return;
+    }
+
+    const std::string prompt(raw_message);
+    g_state.history.push_back(HistoryEntry{false, prompt});
+    TrimRamHistory();
+
+    const uint64_t ui_id = chat_ai->begin_ai_message("...");
+    if (ui_id == 0) {
+        g_state.history.pop_back();
+        return;
+    }
+
+    const uint64_t gen = ++g_state.chat_gen;
+    ActiveStream& st = g_state.stream;
+    st = ActiveStream{};
+    st.phase = StreamPhase::Waiting;
+    st.gen = gen;
+    st.ui_msg_id = ui_id;
+    st.session_id = session_id;
+    st.user_prompt = prompt;
+
+    net::Request req{};
+    req.method = "POST";
+    req.url = g_state.config.url;
+    req.headers = BuildAuthHeaders(g_state.config, true);
+    req.body = BuildChatPayload(g_state.config, g_state.history);
+    req.stream = true;
+    req.connect_timeout_ms = kChatConnectTimeoutMs;
+    req.read_timeout_ms = 0; // No read timeout for long SSE streams
+
+    net::Callbacks cb{};
+    cb.on_chunk = [gen](std::string_view chunk) {
+        if (!g_state.initialized || g_state.stream.gen != gen || chunk.empty()) {
+            return;
+        }
+        g_state.stream.sse_buffer.append(chunk.data(), chunk.size());
+        FlushSseBuffer(g_state.stream, false);
+    };
+
+    cb.on_complete = [gen](net::Response res) {
+        if (!g_state.initialized || g_state.stream.gen != gen) {
+            return;
+        }
+        ActiveStream& cur = g_state.stream;
+        cur.req_id = 0;
+        FlushSseBuffer(cur, true);
+
+        // Drop any malformed trailing incomplete UTF-8 fragment only at EOF.
+        cur.pending_utf8.clear();
+
+        if (res.cancelled) {
+            if (!g_state.history.empty() && !g_state.history.back().is_ai) {
+                g_state.history.pop_back();
+            }
+            CancelActiveStream(true, true);
+            return;
+        }
+
+        // Handle servers/proxies that returned a plain JSON payload instead of SSE.
+        if (res.ok() && cur.full_reply.empty()) {
+            const std::string_view candidate =
+                !res.body.empty() ? std::string_view(res.body)
+                                  : std::string_view(cur.raw_fallback_buffer);
+            std::string non_stream_reply;
+            if (!candidate.empty() &&
+                ExtractJsonString(candidate, {"choices", "0", "message", "content"}, non_stream_reply)) {
+                cur.full_reply = std::move(non_stream_reply);
+                cur.phase = StreamPhase::Streaming;
+            }
+        }
+
+        // Detect HTTP 200 responses that actually wrap an API error object.
+        std::string wrapped_error;
+        if (res.ok() && cur.full_reply.empty()) {
+            const std::string_view candidate =
+                !res.body.empty() ? std::string_view(res.body)
+                                  : std::string_view(cur.raw_fallback_buffer);
+            if (!candidate.empty()) {
+                ExtractJsonString(candidate, {"error", "message"}, wrapped_error);
+            }
+        }
+
+        if (res.ok() && wrapped_error.empty()) {
+            if (cur.phase == StreamPhase::Streaming && cur.displayed_bytes < cur.full_reply.size()) {
+                cur.pending_save_and_title = true;
+            } else {
+                FinalizeCompletedReply();
+            }
+            return;
+        }
+
+        // Failure path: preserve any already-streamed partial reply on screen,
+        // never save it to history, and show a clean readable error message.
+        const uint64_t sid = cur.session_id;
+        const bool had_partial = !TrimView(cur.full_reply).empty();
+        const std::string fallback_body = cur.raw_fallback_buffer;
+        const std::string err_text = !wrapped_error.empty()
+            ? ("Error: " + TruncateUtf8(wrapped_error, 200))
+            : FormatErrorMessage(res, fallback_body);
+
+        if (!g_state.history.empty() && !g_state.history.back().is_ai) {
+            g_state.history.pop_back();
+        }
+
+        if (had_partial) {
+            CancelActiveStream(true, false);
+            ShowNotice(err_text);
+        } else {
+            const uint64_t target_ui = cur.ui_msg_id;
+            cur.ui_msg_id = 0;
+            CancelActiveStream(false, false);
+            if (ChatAiService* svc = GetChatAiService(); svc != nullptr && target_ui != 0) {
+                if (svc->update_ai_message != nullptr) {
+                    svc->update_ai_message(target_ui, err_text.c_str());
+                }
+                if (svc->finish_ai_message != nullptr) {
+                    svc->finish_ai_message(target_ui, false);
+                }
+            }
+        }
+
+        ApplyFallbackTitle(sid);
+        CheckLiveMilestoneReminder(sid);
+    };
+
+    const net::RequestId req_id = net_svc->send(req, std::move(cb));
+    if (req_id == 0) {
+        g_state.history.pop_back();
+        CancelActiveStream(false, false);
+        if (chat_ai->update_ai_message != nullptr) {
+            chat_ai->update_ai_message(ui_id, "Request start nahi ho payi. Dobara try karo.");
+        }
+        if (chat_ai->finish_ai_message != nullptr) {
+            chat_ai->finish_ai_message(ui_id, false);
+        }
+        ApplyFallbackTitle(session_id);
+        CheckLiveMilestoneReminder(session_id);
+        return;
+    }
+    st.req_id = req_id;
+}
+
+void EnsureCallbacksBound() {
+    if (g_state.callbacks_bound) {
+        return;
+    }
+    ChatAiService* svc = GetChatAiService();
+    if (svc == nullptr) {
+        return;
+    }
+    if (svc->set_callbacks != nullptr) {
+        svc->set_callbacks(&OnAiSend, &OnAiReset);
+    }
+    if (svc->set_command_interceptor != nullptr) {
+        svc->set_command_interceptor(&OnCommandIntercept);
+    }
+    if (svc->set_history_loaded_callback != nullptr) {
+        svc->set_history_loaded_callback(&OnAiHistoryLoaded);
+    }
+    g_state.callbacks_bound = true;
+}
+
+// -----------------------------------------------------------------------------
+// Independent AI Chat Module (InitPriority = 140, RenderLayer = 0)
 // -----------------------------------------------------------------------------
 
 class AiChatModule final : public api::Module {
@@ -1057,36 +1722,80 @@ public:
     const char* name() const override { return "ai_chat"; }
 
     void onInit() override {
-        State() = AiState{};
-        LoadConfig(State().config);
+        g_state = AiState{};
+        g_state.initialized = true;
+        LoadConfig();
+        EnsureCallbacksBound();
+    }
 
-        if (ChatAiService* chat = GetChatAi();
-            chat != nullptr && chat->set_callbacks != nullptr) {
-            chat->set_callbacks(&OnChatSend, &OnChatReset);
-            m_bound = true;
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "AI: chat module ready.");
-        } else {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "AI: chat_ai service not found (update action/home.cpp).");
+    void onUpdate(float fallback_dt) override {
+        if (!g_state.initialized) {
+            return;
+        }
+        EnsureCallbacksBound();
+
+        // Sync back to 0 after New Chat so reopening a 1000+ msg chat shows the reminder again.
+        if (g_state.last_opened_session_id != 0 && ActiveSessionId() == 0) {
+            g_state.last_opened_session_id = 0;
+            g_state.next_reminder_milestone = kFirstReminderMilestone;
+        }
+
+        const Uint64 now_perf = SDL_GetPerformanceCounter();
+        const Uint64 freq     = SDL_GetPerformanceFrequency();
+        double dt = static_cast<double>(std::clamp(fallback_dt, 0.0f, 0.05f));
+        if (g_state.last_frame_perf != 0 && now_perf > g_state.last_frame_perf && freq > 0) {
+            const double measured =
+                static_cast<double>(now_perf - g_state.last_frame_perf) / static_cast<double>(freq);
+            if (measured > 0.0 && measured <= 0.12) {
+                dt = std::clamp(measured, 0.0005, 0.05);
+            }
+        }
+        g_state.last_frame_perf = now_perf;
+
+        StepTypingPacing(dt);
+    }
+
+    void onPause(bool paused) override {
+        if (!paused) {
+            g_state.last_frame_perf = 0;
         }
     }
 
     void onShutdown() override {
-        CancelActiveRequest(false);
-        if (m_bound) {
-            if (ChatAiService* chat = GetChatAi();
-                chat != nullptr && chat->set_callbacks != nullptr) {
-                chat->set_callbacks(nullptr, nullptr);
-            }
-            m_bound = false;
-        }
-        State() = AiState{};
-    }
+        g_state.initialized = false;
+        ++g_state.chat_gen;
 
-private:
-    bool m_bound = false;
+        if (net::Service* net_svc = net::get()) {
+            if (g_state.stream.req_id != 0) {
+                net_svc->cancel(g_state.stream.req_id);
+            }
+            for (const PendingTitleReq& req : g_state.title_reqs) {
+                if (req.req_id != 0) {
+                    net_svc->cancel(req.req_id);
+                }
+            }
+        }
+        g_state.title_reqs.clear();
+
+        if (g_state.callbacks_bound) {
+            if (ChatAiService* svc = GetChatAiService()) {
+                if (svc->set_callbacks != nullptr) {
+                    svc->set_callbacks(nullptr, nullptr);
+                }
+                if (svc->set_command_interceptor != nullptr) {
+                    svc->set_command_interceptor(nullptr);
+                }
+                if (svc->set_history_loaded_callback != nullptr) {
+                    svc->set_history_loaded_callback(nullptr);
+                }
+            }
+            g_state.callbacks_bound = false;
+        }
+
+        g_state = AiState{};
+    }
 };
 
 } // namespace
 
-REGISTER_MODULE_EX(AiChatModule, 110, 0)
+REGISTER_MODULE_EX(AiChatModule, 140, 0)
