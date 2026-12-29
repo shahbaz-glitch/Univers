@@ -439,7 +439,7 @@ Java_com_shahbazglitch_ultron_UltronNet_nativeOnComplete(
     res.error = JStringToString(env, error);
     res.cancelled = (res.status == -1 && res.error == "cancelled");
 
-    const bool posted = api::post([id, slot = std::move(slot), res = std::move(res)]() mutable {
+    const bool posted = api::post([id, slot, res = std::move(res)]() mutable {
         (void)TakeRequest(id);
         if (slot->cancelled.load(std::memory_order_acquire)) {
             return;
@@ -453,9 +453,7 @@ Java_com_shahbazglitch_ultron_UltronNet_nativeOnComplete(
     });
 
     if (!posted) {
-        if (auto dropped = TakeRequest(id)) {
-            dropped->cancelled.store(true, std::memory_order_release);
-        }
+        slot->cancelled.store(true, std::memory_order_release);
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "Net: dropped completion for request %lld (main-thread queue unavailable).",
                     static_cast<long long>(request_id));
