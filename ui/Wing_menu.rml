@@ -1,0 +1,217 @@
+<rml>
+<head>
+    <title>Wing Menu</title>
+    <style>
+body {
+    width: 100%;
+    height: 100%;
+    margin: 0px;
+    padding: 0px;
+    overflow: hidden;
+    font-family: "Roboto Flex";
+}
+
+#wm-backdrop {
+    position: absolute;
+    left: 0px;
+    top: 0px;
+    width: 100%;
+    height: 100%;
+    background-color: transparent;
+}
+
+#wm-bar {
+    position: absolute;
+    left: 6%;
+    width: 88%;
+    bottom: 24.4vw;
+    height: 13.2vw;
+    box-sizing: border-box;
+    padding: 0px 3.5vw;
+
+    background-color: #020405;
+    border: 1dp #5fd8f55c;
+    border-radius: 6.6vw 2.8vw 6.6vw 2.8vw;
+
+    box-shadow:
+        #4ccbe824 0px 0px 5dp,
+        #80ecff1a 0px 0px 4dp inset;
+
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow: hidden;
+}
+
+#wm-icons-row,
+#wm-api-row {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+}
+
+#wm-icons-row {
+    justify-content: space-around;
+}
+
+.wm-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 11vw;
+    height: 11vw;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+}
+
+.wm-btn.compact {
+    width: 9.5vw;
+    height: 9.5vw;
+    margin-left: 1vw;
+}
+
+.wm-icon {
+    display: block;
+    width: 6vw;
+    height: 6vw;
+}
+
+#wm-api-masked {
+    flex: 1 1 0px;
+    min-width: 0px;
+    padding: 0px 1.5vw;
+    overflow: hidden;
+    white-space: nowrap;
+    color: #dffaff;
+    font-size: 4.30vw;
+}
+
+#wm-api-input {
+    flex: 1 1 0px;
+    min-width: 0px;
+    height: 7.8vw;
+    margin: 0px;
+    padding: 0px 1.5vw;
+    border-width: 0px;
+    border-color: transparent;
+    background-color: transparent;
+    color: #dffaff;
+    caret-color: #65dfff;
+    font-size: 4.40vw;
+    line-height: 7.8vw;
+}
+
+#wm-icons-row.hidden,
+#wm-api-row.hidden,
+#wm-api-masked.hidden,
+#wm-api-input.hidden,
+#wm-btn-edit.hidden,
+#wm-btn-save.hidden {
+    display: none;
+}
+
+@media (orientation: landscape) {
+    #wm-bar {
+        bottom: 24.4vh;
+        height: 13.2vh;
+        padding: 0px 3.5vh;
+        border-radius: 6.6vh 2.8vh 6.6vh 2.8vh;
+    }
+
+    .wm-btn {
+        width: 11vh;
+        height: 11vh;
+    }
+
+    .wm-btn.compact {
+        width: 9.5vh;
+        height: 9.5vh;
+        margin-left: 1vh;
+    }
+
+    .wm-icon {
+        width: 6vh;
+        height: 6vh;
+    }
+
+    #wm-api-masked {
+        padding: 0px 1.5vh;
+        font-size: 4.30vh;
+    }
+
+    #wm-api-input {
+        height: 7.8vh;
+        padding: 0px 1.5vh;
+        font-size: 4.40vh;
+        line-height: 7.8vh;
+    }
+}
+    </style>
+</head>
+<body>
+
+<div id="wm-backdrop"></div>
+
+<div id="wm-bar">
+
+    <div id="wm-icons-row">
+        <div id="wm-btn-file" class="wm-btn">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path d="M14 3 H7 C5.9 3 5 3.9 5 5 V19 C5 20.1 5.9 21 7 21 H17 C18.1 21 19 20.1 19 19 V8 Z" fill="none" stroke="#8deeff" stroke-width="1.9" stroke-linejoin="round"/>
+                <path d="M14 3 V8 H19" fill="none" stroke="#8deeff" stroke-width="1.9" stroke-linejoin="round"/>
+            </svg>
+        </div>
+
+        <div id="wm-btn-camera" class="wm-btn">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path d="M4 8 C4 6.9 4.9 6 6 6 H8.5 L10 4 H14 L15.5 6 H18 C19.1 6 20 6.9 20 8 V18 C20 19.1 19.1 20 18 20 H6 C4.9 20 4 19.1 4 18 Z" fill="none" stroke="#8deeff" stroke-width="1.9" stroke-linejoin="round"/>
+                <circle cx="12" cy="13" r="3.4" fill="none" stroke="#8deeff" stroke-width="1.9"/>
+            </svg>
+        </div>
+
+        <div id="wm-btn-screen" class="wm-btn">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="#8deeff" stroke-width="1.9"/>
+                <path d="M8 20 H16 M12 16 V20" fill="none" stroke="#8deeff" stroke-width="1.9" stroke-linecap="round"/>
+                <path d="M12 13 V7.5 M9.5 10 L12 7.5 L14.5 10" fill="none" stroke="#8deeff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        </div>
+
+        <div id="wm-btn-api" class="wm-btn">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="8" cy="14" r="4" fill="none" stroke="#8deeff" stroke-width="1.9"/>
+                <path d="M11 11 L19.5 3.5 M16.5 6.2 L19 8.5 M14 8.5 L16 10.5" fill="none" stroke="#8deeff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        </div>
+    </div>
+
+    <div id="wm-api-row" class="hidden">
+        <div id="wm-api-masked"></div>
+        <input id="wm-api-input" class="hidden" type="text" maxlength="512" />
+
+        <div id="wm-btn-edit" class="wm-btn compact">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path d="M4 20 L8.5 19 L19.2 8.3 C20.0 7.5 20.0 6.2 19.2 5.4 L18.6 4.8 C17.8 4.0 16.5 4.0 15.7 4.8 L5 15.5 Z" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M13.8 6.7 L17.3 10.2" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round"/>
+            </svg>
+        </div>
+
+        <div id="wm-btn-save" class="wm-btn compact hidden">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path d="M5 13 L10 18 L19 7" fill="none" stroke="#8deeff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        </div>
+
+        <div id="wm-btn-cancel" class="wm-btn compact">
+            <svg class="wm-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path d="M6 6 L18 18 M18 6 L6 18" fill="none" stroke="#ff8d9b" stroke-width="2.4" stroke-linecap="round"/>
+            </svg>
+        </div>
+    </div>
+
+</div>
+
+</body>
+</rml>
