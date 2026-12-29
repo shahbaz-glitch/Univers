@@ -114,6 +114,13 @@ struct ChatAiService {
     void (*new_chat)() = nullptr;
 };
 
+// Optional popup menu contract (provider name: "wing_menu").
+struct WingMenuService {
+    uint32_t version = 1;
+    void (*toggle)() = nullptr;
+    void (*close)() = nullptr;
+};
+
 namespace {
 
 constexpr char kBarId[]            = "input-bar";
@@ -143,6 +150,7 @@ constexpr float kOlderPreloadThresholdScreens = 1.0f; // trigger 1 screen before
 
 constexpr int kMaxInputVisibleRows = 8;
 constexpr float kKeyboardBreathingGapDp = 10.0f;
+constexpr float kAutoExpandDelaySec = 0.30f;
 constexpr Uint64 kLongPressDurationMs = 650;
 
 constexpr int kBubbleCollapseLineLimit   = 8;
@@ -244,6 +252,8 @@ struct InputState {
     bool updating = false;
     bool input_sync_pending = false;
     bool app_in_background = false;
+    bool auto_expand_done = false;
+    float auto_expand_elapsed = 0.0f;
 
     int last_line_count = 0;
     int last_max_rows = 1;
@@ -327,6 +337,17 @@ InputState& State() {
 KeyboardService* GetKeyboardService() {
     auto* kb = api::get<KeyboardService>("keyboard");
     return (kb != nullptr && kb->version == 1) ? kb : nullptr;
+}
+
+WingMenuService* GetWingMenuService() {
+    auto* menu = api::get<WingMenuService>("wing_menu");
+    return (menu != nullptr && menu->version == 1) ? menu : nullptr;
+}
+
+void CloseWingMenu() {
+    if (WingMenuService* menu = GetWingMenuService(); menu != nullptr && menu->close != nullptr) {
+        menu->close();
+    }
 }
 
 void NotifyAiReset() {
@@ -518,7 +539,7 @@ void MaybeRequestOlderMessages(InputState& state);
 int CountWrappedLines(Rml::ElementText* text_element, float available_width, float cursor_width);
 void UpdateInput(InputState& state);
 void SendCurrentMessage(InputState& state);
-void ToggleBarExpanded(InputState& state);
+void HandleWingTap(InputState& state);
 void BeginEditMessage(InputState& state, Rml::Element* target_bubble);
 void ResetOverscrollImmediate(InputState& state);
 void RelayoutAllChatBubbles(InputState& state);
@@ -1059,6 +1080,7 @@ void StartNewChatSession(InputState& state) {
         return;
     }
 
+    CloseWingMenu();
     ResetOverscrollImmediate(state);
     StopScrollAnimation(state);
     ClearCarriedMomentum(state);
@@ -2048,7 +2070,7 @@ void StartSmoothScrollToAnchor(InputState& state) {
 }
 
 // -----------------------------------------------------------------------------
-// Scroll Sync, Multiline Reset & Wing Toggle
+// Scroll Sync, Multiline Reset & Wing Menu Action
 // -----------------------------------------------------------------------------
 
 void SyncScroll(InputState& state, bool force_top, bool follow_end) {
@@ -2136,30 +2158,22 @@ void ResetMultiline(InputState& state) {
     SyncViewportAndChatLayout(state, false);
 }
 
-void ToggleBarExpanded(InputState& state) {
-    if (!state.bar || !state.input) {
+void HandleWingTap(InputState& state) {
+    if (!state.bar) {
         return;
     }
 
-    const bool expand = !IsBarExpanded(state);
-    SetClass(state.bar, "expanded", expand);
+    if (!IsBarExpanded(state)) {
+        state.auto_expand_done = true;
+        SetClass(state.bar, "expanded", true);
+        return;
+    }
 
-    if (expand) {
-        state.input->Focus();
-        if (KeyboardService* kb = GetKeyboardService();
-            kb != nullptr && kb->refresh_insets != nullptr) {
-            kb->refresh_insets();
-        }
-    } else {
+    if (WingMenuService* menu = GetWingMenuService();
+        menu != nullptr && menu->toggle != nullptr) {
         CancelPendingLongPress(state);
         DismissKeyboard(state);
-
-        if (state.touch_target == TouchTarget::InputScroll) {
-            ResetTouchScroll(state);
-        }
-        if (state.anim_target == TouchTarget::InputScroll) {
-            StopScrollAnimation(state);
-        }
+        menu->toggle();
     }
 }
 
@@ -2333,6 +2347,7 @@ void SendCurrentMessage(InputState& state) {
         return;
     }
 
+    CloseWingMenu();
     DismissKeyboard(state);
     ResetLastBubbleTap(state);
     ResetOverscrollImmediate(state);
@@ -3507,7 +3522,7 @@ public:
                 const bool still_on_wing = is_point_inside(state.wing_hit, release_slop);
                 ResetTouchScroll(state);
                 if (still_on_wing) {
-                    ToggleBarExpanded(state);
+                    HandleWingTap(state);
                 }
                 return true;
             }
@@ -3665,6 +3680,18 @@ public:
             return;
         }
 
+        if (!state.auto_expand_done && state.bar != nullptr) {
+            if (IsBarExpanded(state)) {
+                state.auto_expand_done = true;
+            } else if (!IsOverlayActive(state)) {
+                state.auto_expand_elapsed += static_cast<float>(dt);
+                if (state.auto_expand_elapsed >= kAutoExpandDelaySec) {
+                    state.auto_expand_done = true;
+                    SetClass(state.bar, "expanded", true);
+                }
+            }
+        }
+
         if (state.input_sync_pending) {
             state.input_sync_pending = false;
             UpdateInput(state);
@@ -3798,6 +3825,7 @@ public:
         InputState& state = State();
         state.app_in_background = paused;
         if (paused) {
+            CloseWingMenu();
             if (KeyboardService* kb = GetKeyboardService()) {
                 kb->pause_insets_poll = false;
             }
@@ -3857,7 +3885,7 @@ private:
         TrackHandle(api::on(state.wing_hit, "click", [](Rml::Event&) {
             InputState& st = State();
             if (!IsOverlayActive(st)) {
-                ToggleBarExpanded(st);
+                HandleWingTap(st);
             }
         }));
 
