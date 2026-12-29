@@ -755,22 +755,22 @@ void HandleLifecycleEvent(const SDL_Event& event) {
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
         case SDL_EVENT_WILL_ENTER_FOREGROUND:
-            g_paused.store(true, std::memory_order_release);
             g_surface_dirty.store(true, std::memory_order_release);
             g_resume_reset = true;
-            DestroySwapChain();
-            if (!g_pause_notified) {
-                g_pause_notified = true;
-                NotifyPause(true);
+            if (g_paused.load(std::memory_order_acquire)) {
+                DestroySwapChain();
+                if (!g_pause_notified) {
+                    g_pause_notified = true;
+                    NotifyPause(true);
+                }
             }
             break;
 
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             g_surface_dirty.store(true, std::memory_order_release);
-            g_paused.store(false, std::memory_order_release);
             g_resume_reset = true;
             UpdateDisplayRefreshRate();
-            if (g_pause_notified) {
+            if (!g_paused.load(std::memory_order_acquire) && g_pause_notified) {
                 g_pause_notified = false;
                 NotifyPause(false);
             }
@@ -793,10 +793,6 @@ void HandleLifecycleEvent(const SDL_Event& event) {
             g_surface_dirty.store(true, std::memory_order_release);
             g_resume_reset = true;
             DestroySwapChain();
-            break;
-
-        case SDL_EVENT_LOW_MEMORY:
-            g_low_memory.store(true, std::memory_order_release);
             break;
 
         case SDL_EVENT_TERMINATING:
@@ -1027,12 +1023,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    SDL_AddEventWatch(AndroidLifecycleWatch, nullptr);
-
     // Raw Android window (NO SDL_WINDOW_OPENGL: Filament owns EGL/GLES exclusively)
     SDL_PropertiesID props = SDL_CreateProperties();
     if (props == 0) {
-        SDL_RemoveEventWatch(AndroidLifecycleWatch, nullptr);
         SDL_Quit();
         return 2;
     }
@@ -1048,10 +1041,11 @@ int main(int argc, char** argv) {
 
     if (g_window == nullptr) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Core: window failed: %s", SDL_GetError());
-        SDL_RemoveEventWatch(AndroidLifecycleWatch, nullptr);
         SDL_Quit();
         return 3;
     }
+
+    SDL_AddEventWatch(AndroidLifecycleWatch, nullptr);
 
     int pxW = 0, pxH = 0;
     if (SDL_GetWindowSizeInPixels(g_window, &pxW, &pxH) && pxW > 0 && pxH > 0) {
